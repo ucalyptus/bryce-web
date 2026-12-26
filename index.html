@@ -6,32 +6,32 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2b2b30">
 <meta name="description" content="A browser recreation of MetaCreations Bryce 3D (1997): terrains, sky, materials and a raytracer, rendered with WebGL 2.">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 <div id="app">
   <div id="menubar">
     <div class="brand"><span class="logo">B3</span> Bryce 3D</div>
     <div class="menus" id="menus"></div>
-    <div class="menu-right" id="build-label">1997 · WebGL 2 · Batch 3</div>
+    <div class="menu-right" id="build-label">1997 · WebGL 2 · Batch 4</div>
   </div>
   <div id="work">
     <div id="rail" role="tablist" aria-label="Palettes"></div>
-    <div id="palette">
+    <div id="palette" role="tabpanel" aria-label="Palette">
       <div id="palette-head"><span id="palette-title">Create</span><span class="triangle">▾</span></div>
       <div id="palette-body"></div>
     </div>
     <div id="stage">
-      <div id="tabs"></div>
+      <div id="tabs" role="tablist" aria-label="Palettes"></div>
       <div id="viewport">
         <div id="viewbox">
-          <canvas id="gl" aria-label="Bryce 3D viewport. Drag to orbit, pinch or scroll to zoom."></canvas>
+          <canvas id="gl" tabindex="0" role="img" aria-label="Bryce 3D viewport. Drag to orbit, pinch or scroll to zoom. Keyboard: A D W S orbit, Q E zoom, Space play or pause."></canvas>
           <canvas id="overlay"></canvas>
           <div id="nav"><canvas id="navcanvas" width="96" height="72"></canvas></div>
           <div id="render-badge" hidden>Rendering…</div>
         </div>
       </div>
-      <div id="statusbar"><span id="status-text">Ready</span><span id="status-right"></span></div>
+      <div id="statusbar"><span id="status-text" role="status" aria-live="polite">Ready</span><span id="status-right"></span></div>
       <div id="timeline"></div>
     </div>
   </div>
@@ -41,6 +41,6 @@
 <div id="drop-hint" hidden>Drop a .br3.json scene, or an image (picture object / texture / heightmap)</div>
 <input type="file" id="file-open" accept=".json,.br3.json,application/json" hidden>
 <input type="file" id="file-image" accept="image/*" hidden>
-<script type="module" src="js/app.js?v=3"></script>
+<script type="module" src="js/app.js?v=4"></script>
 </body>
 </html>

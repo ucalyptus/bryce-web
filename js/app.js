@@ -1,30 +1,30 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js?v=3';
+} from './terrain.js?v=4';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
   skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
   hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js?v=3';
+} from './presets.js?v=4';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
   orbitDegreesPerPixel, clampLat,
-} from './gl-renderer.js?v=3';
+} from './gl-renderer.js?v=4';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
   MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
-} from './scene-io.js?v=3';
+} from './scene-io.js?v=4';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const BUILD_LABEL = 'Batch 3'; // keep in sync with ?v= asset URLs
+export const BUILD_LABEL = 'Batch 4'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -822,9 +822,11 @@ function setShaderOp(op) {
    ===================================================================== */
 const PALETTE_TITLES = { create: 'Create', edit: 'Edit', sky: 'Sky & Fog', materials: 'Materials', control: 'Control' };
 
+let paletteScrollTop = 0;
 function renderPalette() {
   const body = $('palette-body');
   if (!body) return;
+  paletteScrollTop = body.scrollTop || 0;
   $('palette-title').textContent = PALETTE_TITLES[state.palette] || 'Create';
   document.querySelectorAll('#tabs .tab[data-pal]').forEach((b) => b.classList.toggle('active', b.dataset.pal === state.palette));
   document.querySelectorAll('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.pal === state.palette));
@@ -833,6 +835,16 @@ function renderPalette() {
   else if (state.palette === 'sky') renderSky(body);
   else if (state.palette === 'materials') renderMaterials(body);
   else renderControl(body);
+  // Rebuilding innerHTML resets scroll; restore it so editing a slider
+  // low in the palette doesn't jump (setPalette/load reset it to 0).
+  body.scrollTop = paletteScrollTop;
+  document.querySelectorAll('#tabs .tab[data-pal], .rail-btn[data-pal]').forEach((b) =>
+    b.setAttribute('aria-selected', b.dataset.pal === state.palette ? 'true' : 'false'));
+}
+function paletteToTop() {
+  paletteScrollTop = 0;
+  const body = $('palette-body');
+  if (body) body.scrollTop = 0;
 }
 
 function renderCreate(body) {
@@ -1110,7 +1122,8 @@ function renderMaterials(body) {
       ${range('Ambience', 'data-matfield', 'ambient', m.ambient, 0, 1, 0.01, 2)}
       ${range('Specularity', 'data-matfield', 'specular', m.specular, 0, 1, 0.01, 2)}`;
     if (sel.type !== OBJ.light) html += `${range('Metallicity', 'data-matfield', 'metallic', m.metallic, 0, 1, 0.01, 2)}
-      ${range('Reflection', 'data-matfield', 'reflection', m.reflection, 0, 1, 0.01, 2)}`;
+      ${range('Reflection', 'data-matfield', 'reflection', m.reflection, 0, 1, 0.01, 2)}
+      ${range('Reflection Blur (roughness)', 'data-matfield', 'roughness', m.roughness || 0, 0, 1, 0.01, 2)}`;
     if (sel.type !== OBJ.light) html += `${range('Transparency', 'data-matfield', 'transparency', m.transparency, 0, 1, 0.01, 2)}`;
     if (sel.type !== OBJ.light) html += `${range('Bump Height', 'data-matfield', 'bump', m.bump, 0, 1, 0.01, 2)}`;
     html += `${range('Refraction (IOR)', 'data-matfield', 'ior', m.ior, 1, 2.5, 0.01, 2)}
@@ -1146,7 +1159,7 @@ function renderMaterials(body) {
     }
     html += `<div class="row"><button class="btn small" id="mat-copy">Copy Material</button>
       <button class="btn small" id="mat-paste" ${matClipboard ? '' : 'disabled'}>Paste Material</button></div>
-    <div class="hint">Presets replace the material of the selected object. Sliders edit it live. Glass refracts the scene behind it.</div>`;
+    <div class="hint">Presets replace the material of the selected object. Sliders edit it live. Glass refracts the scene behind it. Reflection Blur is glossy roughness (0 = mirror); blur is progressive, so higher Quality = smoother.</div>`;
   } else {
     html += `<div class="hint">Select an object to edit its material.</div>`;
   }
@@ -1359,8 +1372,9 @@ function renderControl(body) {
     <option value="linear" ${a.ease !== 'smooth' ? 'selected' : ''}>Linear</option>
     <option value="smooth" ${a.ease === 'smooth' ? 'selected' : ''}>Smooth (ease in/out)</option>
   </select></div>
-  <div class="hint">Set the frame on the timeline, place the camera / object / sky / material, then click Add Key. Keys capture camera + sky (sun, clouds, haze, fog) + selected object transform and material (colour, diffusion, transparency, reflection). Space plays/pauses.</div>
-  <div class="hint">Camera keys: ${((a.tracks.camera || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none')} · Sky keys: ${((a.tracks.sky || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none')} · Material tracks: ${Object.keys(a.tracks.materials || {}).length}</div>
+  <div class="hint">Set the frame on the timeline, place the camera / object / sky / material, then click Add Key. Keys capture camera + full sky (colours, sun, moon, clouds, haze, fog) + selected object transform and material (colour, diffusion, transparency, reflection, roughness) — terrain, water and lights included. Space plays/pauses.</div>
+  <div class="hint" id="anim-key-summary">${keySummaryText()}</div>
+  ${keyListHtml()}
   <div class="section-title">Camera Views</div>
   <div class="row"><button class="btn small" id="cam-slot-save" ${(scene.cameraSlots || []).length >= MAX_CAMERA_SLOTS ? 'disabled' : ''}>Save Current View</button>
   <span class="hint">${(scene.cameraSlots || []).length}/${MAX_CAMERA_SLOTS} saved</span></div>
@@ -1442,6 +1456,15 @@ function renderControl(body) {
     });
   });
   body.querySelector('#anim-ease').onchange = (e) => { scene.anim.ease = e.target.value; changed(); };
+  body.querySelectorAll('[data-keyjump]').forEach((b) => {
+    b.onclick = () => jumpToFrame(+b.dataset.keyjump);
+  });
+  body.querySelectorAll('[data-keydel]').forEach((b) => {
+    b.onclick = () => {
+      const [track, frame, ...rest] = b.dataset.keydel.split(':');
+      deleteKeyAt(track, +frame, rest.join(':'));
+    };
+  });
   const q = body.querySelector('#render-quality');
   q.onchange = () => { state.quality = +q.value; };
   body.querySelector('#ctl-render').onclick = renderToViewport;
@@ -1719,7 +1742,9 @@ function loadSceneObject(loaded, label) {
   } else toast(label || 'Scene loaded');
   buildTimeline();
   resizeViewport();
+  paletteScrollTop = 0;
   renderPalette();
+  paletteToTop(); // demo/load: start at top of palette, not Demo Scenes
   changed();
   state.dirty = false;
 }
@@ -1915,8 +1940,35 @@ function evalAnim(frame) {
   const skyKeys = a.tracks.sky || [];
   if (skyKeys.length) {
     const k = lerpTrack(skyKeys, frame), sky = scene.sky;
-    for (const f of ['sunAz', 'sunEl', 'cloudCover', 'hazeDensity', 'fogDensity']) {
+    for (const f of ['sunAz', 'sunEl', 'sunSize', 'sunIntensity', 'cloudCover',
+      'cloudSpeed', 'hazeDensity', 'fogDensity', 'stars',
+      'moonAz', 'moonEl', 'moonSize', 'moonIntensity']) {
       if (typeof k[f] === 'number') sky[f] = k[f];
+    }
+    // Colours (batch-4 fix): batch<=3 keys have none, so they leave the
+    // live colours untouched instead of stomping them with defaults.
+    for (const f of ['zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor']) {
+      if (Array.isArray(k[f])) sky[f] = [...k[f]];
+    }
+    // Preset label + moon toggle: exact key frame wins; between two
+    // different skies the honest label is Custom.
+    const sorted = skyKeys.slice().sort((x, y) => x.f - y.f);
+    const exact = sorted.find((x) => x.f === Math.round(frame));
+    if (exact) {
+      if (exact.name) sky.name = exact.name;
+      if (typeof exact.moonOn === 'boolean') sky.moonOn = exact.moonOn;
+    } else if (frame > sorted[0].f && frame < sorted[sorted.length - 1].f) {
+      let i = 0;
+      while (i < sorted.length - 1 && sorted[i + 1].f < frame) i++;
+      const ka = sorted[i], kb = sorted[i + 1];
+      if (ka.name && kb.name) sky.name = ka.name === kb.name ? ka.name : 'Custom';
+      if (typeof ka.moonOn === 'boolean' && typeof kb.moonOn === 'boolean') {
+        sky.moonOn = (frame - ka.f) < (kb.f - frame) ? ka.moonOn : kb.moonOn;
+      }
+    } else {
+      const edge = frame <= sorted[0].f ? sorted[0] : sorted[sorted.length - 1];
+      if (edge.name) sky.name = edge.name;
+      if (typeof edge.moonOn === 'boolean') sky.moonOn = edge.moonOn;
     }
   }
   const ot = a.tracks.objects || {};
@@ -1932,7 +1984,7 @@ function evalAnim(frame) {
     if (!o || !mt[id].length) continue;
     const k = lerpTrack(mt[id], frame);
     if (Array.isArray(k.color)) o.mat.color = [...k.color];
-    for (const f of ['diffuse', 'transparency', 'reflection']) {
+    for (const f of ['diffuse', 'transparency', 'reflection', 'roughness', 'lightIntensity']) {
       if (typeof k[f] === 'number') o.mat[f] = k[f];
     }
   }
@@ -1949,26 +2001,37 @@ function addKey() {
   a.tracks.materials = a.tracks.materials || {};
   upsertKey(a.tracks.camera, { f, lon: c.lon, lat: c.lat, dist: c.dist, fov: c.fov, target: [...c.target] });
   const sky = scene.sky;
+  // Full sky capture (batch-4 fix): colours + preset name included, so
+  // scrubbing Blue Skies -> Sunset -> back restores the blue.
   upsertKey(a.tracks.sky, {
-    f, sunAz: sky.sunAz, sunEl: sky.sunEl, cloudCover: sky.cloudCover,
+    f, name: sky.name, moonOn: !!sky.moonOn,
+    sunAz: sky.sunAz, sunEl: sky.sunEl, sunSize: sky.sunSize, sunIntensity: sky.sunIntensity,
+    cloudCover: sky.cloudCover, cloudSpeed: sky.cloudSpeed || 0,
     hazeDensity: sky.hazeDensity, fogDensity: sky.fogDensity ?? sky.hazeDensity,
+    stars: sky.stars, moonAz: sky.moonAz, moonEl: sky.moonEl,
+    moonSize: sky.moonSize, moonIntensity: sky.moonIntensity,
+    zenith: [...sky.zenith], horizon: [...sky.horizon], ground: [...sky.ground],
+    hazeColor: [...sky.hazeColor], sunColor: [...sky.sunColor],
+    cloudColor: [...sky.cloudColor], moonColor: [...sky.moonColor],
   });
   const sel = getSelected();
   const parts = ['camera', 'sky'];
-  if (sel && sel.type !== OBJ.light && sel.type !== OBJ.terrain && sel.type !== OBJ.water) {
+  // Every selected object keys transform + material, terrain/water/light
+  // included (batch-3 QA: Material tracks stayed 0 for a terrain).
+  if (sel) {
     a.tracks.objects[sel.id] = a.tracks.objects[sel.id] || [];
     upsertKey(a.tracks.objects[sel.id], { f, pos: [...sel.pos], rot: [...sel.rot], scale: [...sel.scale] });
     parts.push(sel.name + ' transform');
-  }
-  if (sel && sel.type !== OBJ.light) {
     a.tracks.materials[sel.id] = a.tracks.materials[sel.id] || [];
     upsertKey(a.tracks.materials[sel.id], {
       f, color: [...sel.mat.color], diffuse: sel.mat.diffuse,
       transparency: sel.mat.transparency, reflection: sel.mat.reflection,
+      roughness: sel.mat.roughness || 0, lightIntensity: sel.mat.lightIntensity ?? 1.4,
     });
     parts.push(sel.name + ' material');
   }
   changed();
+  refreshKeySummary();
   if (state.palette === 'control') renderPalette();
   toast(`Key added at frame ${f} (${parts.join(' + ')})`);
 }
@@ -1982,8 +2045,63 @@ function deleteKey() {
     a.tracks.materials[sel.id] = a.tracks.materials[sel.id].filter((k) => k.f !== f);
   }
   changed();
+  refreshKeySummary();
   if (state.palette === 'control') renderPalette();
   toast(`Key deleted at frame ${f}`);
+}
+/* Key summary + per-key list (batch 4): counts refresh immediately after
+   Add/Del Key; chips jump to a frame, x deletes that one key. */
+function keySummaryText() {
+  const a = scene.anim;
+  const frames = (arr) => (arr || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none';
+  const matCount = Object.values(a.tracks.materials || {}).reduce((n, arr) => n + arr.length, 0);
+  const objCount = Object.values(a.tracks.objects || {}).reduce((n, arr) => n + arr.length, 0);
+  return `Camera keys: ${frames(a.tracks.camera)} · Sky keys: ${frames(a.tracks.sky)} · Object keys: ${objCount} · Material keys: ${matCount}`;
+}
+function refreshKeySummary() {
+  const el = $('anim-key-summary');
+  if (el) el.textContent = keySummaryText();
+}
+function keyListHtml() {
+  const a = scene.anim;
+  const row = (label, track, id, keys) => {
+    if (!keys || !keys.length) return '';
+    const chips = keys.slice().sort((x, y) => x.f - y.f).map((k) =>
+      `<span class="key-chip"><button class="btn small" data-keyjump="${k.f}" title="Jump to frame ${k.f}">${k.f}</button><button class="btn small" data-keydel="${track}:${k.f}:${esc(id || '')}" title="Delete this key" aria-label="Delete ${esc(label)} key at frame ${k.f}">×</button></span>`).join(' ');
+    return `<div class="row key-row"><span class="hint">${esc(label)}</span>${chips}</div>`;
+  };
+  let html = row('Camera', 'camera', '', a.tracks.camera) + row('Sky', 'sky', '', a.tracks.sky);
+  for (const [id, keys] of Object.entries(a.tracks.objects || {})) {
+    const o = scene.objects.find((x) => x.id === id);
+    html += row((o ? o.name : id) + ' transform', 'objects', id, keys);
+  }
+  for (const [id, keys] of Object.entries(a.tracks.materials || {})) {
+    const o = scene.objects.find((x) => x.id === id);
+    html += row((o ? o.name : id) + ' material', 'materials', id, keys);
+  }
+  return html;
+}
+function jumpToFrame(f) {
+  scene.anim.frame = clamp(Math.round(f), 0, scene.anim.frames - 1);
+  scene.anim.playing = false;
+  evalAnim(scene.anim.frame);
+  state.maxSamples = previewTarget();
+  changed();
+  updateTimelineUI();
+  if (['edit', 'sky', 'materials', 'control'].includes(state.palette)) renderPalette();
+}
+function deleteKeyAt(track, frame, id) {
+  const a = scene.anim;
+  if (track === 'camera' || track === 'sky') {
+    a.tracks[track] = (a.tracks[track] || []).filter((k) => k.f !== frame);
+  } else if (a.tracks[track] && a.tracks[track][id]) {
+    a.tracks[track][id] = a.tracks[track][id].filter((k) => k.f !== frame);
+    if (!a.tracks[track][id].length) delete a.tracks[track][id];
+  }
+  changed();
+  refreshKeySummary();
+  if (state.palette === 'control') renderPalette();
+  toast(`Key deleted at frame ${frame}`);
 }
 let playTs = 0;
 function animLoop(ts) {
@@ -2188,6 +2306,7 @@ function openShortcuts() {
       <div><b>Space</b> — Play / pause animation</div>
       <div><b>F</b> — Frame selected object</div>
       <div><b>Arrow keys</b> — Nudge selected object (Shift = up/down)</div>
+      <div><b>A/D · W/S · Q/E</b> — Orbit camera / zoom from keyboard (Shift = bigger step)</div>
       <div><b>?</b> — This dialog</div>
       <div><b>Pinch</b> — Zoom (touch) · <b>Two-finger drag</b> — Pan</div>
       <div>Scenes save as <b>.br3.json</b>; binary .br3 files from 1997 cannot be opened. Work autosaves in this browser.</div>
@@ -2207,7 +2326,7 @@ function openAbout() {
       <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
       <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension <b>.br3.json</b>; binary .br3 files from the 1997 software cannot be opened or saved.</div>
       <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
-      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=3). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
+      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=4). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2290,9 +2409,12 @@ function buildMenus() {
   const host = $('menus');
   host.innerHTML = '';
   MENUS.forEach((m, i) => {
-    const b = document.createElement('div');
+    const b = document.createElement('button');
+    b.type = 'button';
     b.className = 'menu';
     b.textContent = m[0];
+    b.setAttribute('aria-haspopup', 'menu');
+    b.setAttribute('aria-expanded', 'false');
     b.onclick = (e) => { e.stopPropagation(); if (b.classList.contains('open')) { closeMenu(); } else openMenu(i, b); };
     host.appendChild(b);
   });
@@ -2306,7 +2428,7 @@ const RAIL_ICONS = {
   materials: '<svg viewBox="0 0 32 32"><defs><radialGradient id="mg" cx="35%" cy="30%" r="75%"><stop offset="0" stop-color="#fff"/><stop offset=".45" stop-color="#c8512f"/><stop offset="1" stop-color="#3a1410"/></radialGradient></defs><circle cx="16" cy="16" r="11" fill="url(#mg)" stroke="#3a2410"/></svg>',
   control: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="11" fill="#d8d4c8" stroke="#3a2410"/><path d="M16 16l7-7" stroke="#3a2410" stroke-width="2.4"/><circle cx="16" cy="16" r="3" fill="#8a5a2b"/><path d="M16 5v3M16 24v3M5 16h3M24 16h3" stroke="#3a2410"/></svg>',
 };
-function setPalette(p) { state.palette = p; renderPalette(); }
+function setPalette(p) { state.palette = p; paletteScrollTop = 0; renderPalette(); paletteToTop(); }
 function buildTabs() {
   const tabs = $('tabs');
   const rail = $('rail');
@@ -2314,6 +2436,8 @@ function buildTabs() {
   TABS.forEach(([id, label]) => {
     const b = document.createElement('button');
     b.className = 'tab'; b.dataset.pal = id; b.textContent = label;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-selected', id === state.palette ? 'true' : 'false');
     b.onclick = () => setPalette(id);
     tabs.appendChild(b);
   });
@@ -2326,17 +2450,28 @@ function buildTabs() {
   TABS.forEach(([id, label]) => {
     const b = document.createElement('button');
     b.className = 'rail-btn'; b.dataset.pal = id; b.title = label;
+    b.setAttribute('role', 'tab');
+    b.setAttribute('aria-label', label);
+    b.setAttribute('aria-selected', id === state.palette ? 'true' : 'false');
     b.innerHTML = RAIL_ICONS[id] || label[0];
     b.onclick = () => setPalette(id);
     rail.appendChild(b);
   });
+  // Render lives in the rail too: on phones the rail is the only nav
+  // (top tab strip hidden), so Render must not be missing there.
+  const rr = document.createElement('button');
+  rr.className = 'rail-btn rail-render'; rr.title = 'Render';
+  rr.setAttribute('aria-label', 'Render');
+  rr.innerHTML = '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="10" fill="#e9a23a" stroke="#7a4a12"/><polygon points="13,11 23,16 13,21" fill="#1c1c1c"/></svg>';
+  rr.onclick = renderToViewport;
+  rail.appendChild(rr);
 }
 function buildTimeline() {
   const tl = $('timeline');
   if (!tl) return;
-  tl.innerHTML = `<button class="btn small" id="tl-play">${scene.anim.playing ? '❚❚' : '▶'}</button>
+  tl.innerHTML = `<button class="btn small" id="tl-play" aria-label="Play or pause animation">${scene.anim.playing ? '❚❚' : '▶'}</button>
     <span id="tl-frame" style="min-width:92px">Frame ${Math.floor(scene.anim.frame)} / ${scene.anim.frames - 1}</span>
-    <div class="grow"><input type="range" id="tl-slider" min="0" max="${scene.anim.frames - 1}" step="1" value="${Math.floor(scene.anim.frame)}"></div>
+    <div class="grow"><input type="range" id="tl-slider" aria-label="Animation frame" min="0" max="${scene.anim.frames - 1}" step="1" value="${Math.floor(scene.anim.frame)}"></div>
     <button class="btn small" id="tl-addkey">Add Key</button>
     <button class="btn small" id="tl-delkey">Del Key</button>
     <span class="hint">${scene.anim.fps} fps</span>`;
@@ -2538,6 +2673,19 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelected(); return; }
   if (e.key === ' ') { e.preventDefault(); togglePlay(); return; }
   if (k === '?') { openShortcuts(); return; }
+  if (['w', 'a', 's', 'd', 'q', 'e'].includes(k) && !e.altKey) {
+    // Keyboard camera: A/D orbit lon, W/S orbit lat, Q/E zoom.
+    const c = scene.camera, step = e.shiftKey ? 15 : 5;
+    if (k === 'a') c.lon -= step;
+    else if (k === 'd') c.lon += step;
+    else if (k === 'w') c.lat = clampLat(c.lat + step);
+    else if (k === 's') c.lat = clampLat(c.lat - step);
+    else if (k === 'q') c.dist = clamp(c.dist * 1.12, 0.5, 40);
+    else if (k === 'e') c.dist = clamp(c.dist / 1.12, 0.5, 40);
+    state.maxSamples = previewTarget();
+    changed();
+    return;
+  }
   const sel = getSelected();
   if (k === 'f' && sel) {
     pushUndo();
@@ -2727,5 +2875,5 @@ boot();
 // expose for debugging / tests in browser console
 window.bryce = {
   get scene() { return scene; }, set scene(v) { scene = v; },
-  state, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, changed, loadDemo, surpriseMe,
+  state, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, deleteKeyAt, jumpToFrame, keySummaryText, changed, loadDemo, surpriseMe,
 };

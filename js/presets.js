@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=7';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=8';
 
 export function hex(h) {
   const s = h.replace('#', '');
@@ -159,19 +159,19 @@ for (const p of SKY_PRESETS) {
   // Upper cloud deck (batch 6, strengthened batch 7 after QA could not
   // see it): a distinct finer deck at 85% of main cover. The shader
   // threshold/alpha also changed; either alone was too faint.
-  if (p.cloudLayer2 === undefined) p.cloudLayer2 = Math.round(p.cloudCover * 0.85 * 100) / 100;
+  if (p.cloudLayer2 === undefined) p.cloudLayer2 = Math.round(p.cloudCover * 1.0 * 100) / 100; // batch 8: deck separation
   // God rays + cloud shadows (batch 7). Beams read best at low sun /
   // in haze; night skies get none. Cloud shadow tracks cover so the
   // ground pattern matches the sky the user sees.
   if (p.beamStrength === undefined) {
-    p.beamStrength = { 'Blue Skies': 0.35, 'Sunrise': 0.65, 'Sunset': 0.65,
+    p.beamStrength = { 'Blue Skies': 0.35, 'Sunrise': 0.6, 'Sunset': 0.6,
       'Psychedelic Sunset': 0.6, 'Golden Hour': 0.55, 'Overcast': 0.12,
       'Storm': 0.08, 'Night': 0, 'Moonlit': 0, 'Alien': 0.4,
       'Mars': 0.25, 'Misty Morning': 0.5 }[p.name] ?? 0.3;
   }
   if (p.beamDensity === undefined) p.beamDensity = 0.45;
   if (p.cloudShadow === undefined) {
-    p.cloudShadow = Math.round(Math.min(0.55, p.cloudCover * 0.65) * 100) / 100;
+    p.cloudShadow = Math.round(Math.min(0.65, p.cloudCover * 0.85) * 100) / 100; // batch 8 contrast
   }
 }
 

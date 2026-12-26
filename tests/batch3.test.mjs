@@ -17,15 +17,15 @@ const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
 test('cache-busting: every asset URL versioned, _headers revalidates', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=7/);
-  assert.match(html, /js\/app\.js\?v=7/);
-  assert.match(html, /Batch 7/); // visible build label
+  assert.match(html, /style\.css\?v=8/);
+  assert.match(html, /js\/app\.js\?v=8/);
+  assert.match(html, /Batch 8/); // visible build label
   assert.match(html, /name="viewport" content="width=device-width/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js']) {
     const src = read(f);
     const imports = [...src.matchAll(/from '(\.\/[^']+)'/g)].map((m) => m[1]);
     assert.ok(imports.length > 0, f);
-    for (const spec of imports) assert.ok(spec.endsWith('?v=7'), `${f}: ${spec}`);
+    for (const spec of imports) assert.ok(spec.endsWith('?v=8'), `${f}: ${spec}`);
   }
   const headers = read('_headers');
   // Cloudflare Pages syntax: path line, then indented header lines.

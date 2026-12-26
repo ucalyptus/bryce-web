@@ -1,35 +1,35 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js?v=6';
+} from './terrain.js?v=7';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
   skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
   hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js?v=6';
+} from './presets.js?v=7';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
-  orbitDegreesPerPixel, clampLat,
-} from './gl-renderer.js?v=6';
+  orbitDegreesPerPixel, clampLat, regionRect,
+} from './gl-renderer.js?v=7';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
   MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
-} from './scene-io.js?v=6';
+} from './scene-io.js?v=7';
 import {
   createPerfState, notePassTime, adaptScale, interactionCaps,
   beginInteraction, endInteraction, isInteracting,
   calibrateFromBenchmark, sanitizePerfSettings, formatPerfMeter,
-} from './perf.js?v=6';
+} from './perf.js?v=7';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const BUILD_LABEL = 'Batch 6'; // keep in sync with ?v= asset URLs
+export const BUILD_LABEL = 'Batch 7'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -255,13 +255,24 @@ function endInteractionMode(source) {
     touch(); // refine to Quality from the interaction cap
   }
 }
-let interactionDebounce = 0;
+const interactionTimers = new Map();
 function pulseInteraction(source, ms = 220) {
   // Wheel / keyboard / slider-arrow gestures have no pointerup: enter
   // interaction mode now, leave it shortly after the last event.
+  // Per-source timers (batch-7 fix): one shared debounce meant a second
+  // source overwrote the first source's end timer, leaving it in the
+  // interacting set forever — owner QA: keyboard orbit stuck at
+  // 301x226 blurry until a mouse drag-release cleared it.
   beginInteractionMode(source);
-  clearTimeout(interactionDebounce);
-  interactionDebounce = setTimeout(() => endInteractionMode(source), ms);
+  clearTimeout(interactionTimers.get(source));
+  interactionTimers.set(source, setTimeout(() => {
+    interactionTimers.delete(source);
+    endInteractionMode(source);
+  }, ms));
+}
+function clearInteractionTimers() {
+  for (const t of interactionTimers.values()) clearTimeout(t);
+  interactionTimers.clear();
 }
 function changed(opts = {}) {
   lastActivityAt = performance.now();
@@ -289,7 +300,10 @@ function renderToViewport() {
 let syncSampleCounter = 0;
 function harvestGpuTimes() {
   if (!renderer) return;
-  for (const ms of renderer.pollPassTimes()) notePassTime(perf, ms, 'gpu');
+  const interacting = isInteracting(perf);
+  for (const ms of renderer.pollPassTimes()) {
+    notePassTime(perf, ms, 'gpu', { interacting });
+  }
 }
 function loop() {
   rafId = 0;
@@ -319,7 +333,7 @@ function loop() {
         const syncMs = renderer.previewSample(scene, sampleIdx,
           sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx),
           isInteracting(perf) ? 0 : 1, { syncTime: wantSync });
-        if (typeof syncMs === 'number') notePassTime(perf, syncMs, 'sync');
+        if (typeof syncMs === 'number') notePassTime(perf, syncMs, 'sync', { interacting: isInteracting(perf) });
         sampleIdx++;
       } while (sampleIdx < maxS && !isSoftware && performance.now() - t0 < budget);
       harvestGpuTimes();
@@ -1123,7 +1137,10 @@ function renderSky(body) {
   <div class="section-title">Atmosphere</div>
   ${range('Cloud Cover', 'data-sky', 'cloudCover', s.cloudCover, 0, 1, 0.01, 2)}
   ${range('Cloud Drift', 'data-sky', 'cloudSpeed', s.cloudSpeed || 0, 0, 1, 0.01, 2)}
-  ${range('Upper Cloud Layer', 'data-sky', 'cloudLayer2', s.cloudLayer2 ?? s.cloudCover * 0.55, 0, 1, 0.01, 2)}
+  ${range('Upper Cloud Layer', 'data-sky', 'cloudLayer2', s.cloudLayer2 ?? s.cloudCover * 0.85, 0, 1, 0.01, 2)}
+  ${range('Light Beams (god rays)', 'data-sky', 'beamStrength', s.beamStrength ?? 0.35, 0, 1, 0.01, 2)}
+  ${range('Beam Density', 'data-sky', 'beamDensity', s.beamDensity ?? 0.45, 0, 1, 0.01, 2)}
+  ${range('Cloud Shadows', 'data-sky', 'cloudShadow', s.cloudShadow ?? Math.min(0.55, s.cloudCover * 0.65), 0, 1, 0.01, 2)}
   ${range('Haze (sky)', 'data-sky', 'hazeDensity', s.hazeDensity, 0, 1, 0.01, 2)}
   ${range('Fog (distance)', 'data-sky', 'fogDensity', s.fogDensity ?? s.hazeDensity, 0, 1, 0.01, 2)}
   ${range('Stars', 'data-sky', 'stars', s.stars, 0, 1, 0.01, 2)}
@@ -1137,7 +1154,7 @@ function renderSky(body) {
   <button class="btn" id="sky-aim">Aim Sun into View</button>
   <div class="row"><button class="btn small" id="sky-export">Export Sky…</button>
   <button class="btn small" id="sky-import">Import Sky…</button></div>
-  <div class="hint">Pick a preset sky, then tune the sun, clouds, haze and colors. Aim Sun puts the sun disc in frame for the current camera.</div>`;
+  <div class="hint">Pick a preset sky, then tune the sun, clouds, haze and colors. Light Beams scatter sunlight through cloud gaps (best looking toward a low sun); Cloud Shadows project the decks onto terrain and water. Aim Sun puts the sun disc in frame for the current camera.</div>`;
   body.querySelectorAll('[data-skypreset]').forEach((b, i) => {
     b.onclick = () => {
       pushUndo();
@@ -1983,12 +2000,12 @@ function openDialog(html) {
   return dlg;
 }
 
-function startRenderJob({ w, h, samples, onProgress, onDone, onCancel }) {
+function startRenderJob({ w, h, samples, region = null, onProgress, onDone, onCancel }) {
   if (!renderer) { toast('WebGL 2 is not available, cannot render'); onCancel && onCancel(); return null; }
   state.busy = true;
   const job = { cancel: false };
   state.job = job;
-  renderer.beginOffscreen(w, h);
+  renderer.beginOffscreen(w, h, region);
   let i = 0;
   const finish = () => { state.busy = false; state.job = null; };
   const step = () => {
@@ -2052,7 +2069,12 @@ function openRenderDialog() {
           <option value="192">Final (192)</option>
         </select></div>
       </div>
-      <div class="hint">The raytracer runs in this browser. Big sizes with many samples can take a while. Stop cancels the render.</div>
+      <div class="row"><label class="hint"><input type="checkbox" id="rd-region-on"> Render region only</label>
+        <div class="field"><span>Left %</span><input type="number" id="rd-rx" min="0" max="99" value="25" style="width:58px"></div>
+        <div class="field"><span>Top %</span><input type="number" id="rd-ry" min="0" max="99" value="25" style="width:58px"></div>
+        <div class="field"><span>Width %</span><input type="number" id="rd-rw" min="1" max="100" value="50" style="width:58px"></div>
+        <div class="field"><span>Height %</span><input type="number" id="rd-rh" min="1" max="100" value="50" style="width:58px"></div></div>
+      <div class="hint">Region renders only that rectangle of the full frame (same camera/framing, fewer pixels — a fast way to check detail or beams at high samples). The raytracer runs in this browser. Big sizes with many samples can take a while. Stop cancels the render.</div>
       <div class="row"><button class="btn" id="rd-start">Render</button><button class="btn" id="rd-stop" disabled>Stop</button><span id="rd-progress" class="hint"></span></div>
       <div id="rd-result"></div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
@@ -2063,11 +2085,17 @@ function openRenderDialog() {
     const w = clamp(Math.round(+dlg.querySelector('#rd-w').value) || d.width, 64, 4096);
     const h = clamp(Math.round(+dlg.querySelector('#rd-h').value) || d.height, 64, 4096);
     const samples = +dlg.querySelector('#rd-q').value;
+    const regionOn = dlg.querySelector('#rd-region-on').checked;
+    const rect = regionOn ? regionRect(w, h, {
+      x: +dlg.querySelector('#rd-rx').value, y: +dlg.querySelector('#rd-ry').value,
+      w: +dlg.querySelector('#rd-rw').value, h: +dlg.querySelector('#rd-rh').value,
+    }) : null;
+    const outW = rect ? rect.w : w, outH = rect ? rect.h : h;
     dlg.querySelector('#rd-start').disabled = true;
     dlg.querySelector('#rd-stop').disabled = false;
     dlg.querySelector('#rd-result').innerHTML = '';
     startRenderJob({
-      w, h, samples,
+      w: outW, h: outH, samples, region: rect,
       onProgress: (i, n) => { pr.textContent = `Sample ${i} / ${n}`; },
       onDone: (cnv) => {
         pr.textContent = 'Done';
@@ -2085,7 +2113,7 @@ function openRenderDialog() {
         b.onclick = () => { saveCanvasAs(cnv, fmt); toast('Image saved'); };
         res.appendChild(document.createElement('br'));
         res.appendChild(b);
-        res.appendChild(document.createTextNode(` ${w}×${h} · ${samples} samples`));
+        res.appendChild(document.createTextNode(` ${outW}×${outH}${rect ? ` region of ${w}×${h}` : ''} · ${samples} samples`));
       },
       onCancel: () => {
         pr.textContent = 'Cancelled';
@@ -2130,7 +2158,8 @@ function evalAnim(frame) {
   if (skyKeys.length) {
     const k = lerpTrack(skyKeys, frame), sky = scene.sky;
     for (const f of ['sunAz', 'sunEl', 'sunSize', 'sunIntensity', 'cloudCover',
-      'cloudSpeed', 'cloudLayer2', 'hazeDensity', 'fogDensity', 'stars',
+      'cloudSpeed', 'cloudLayer2', 'beamStrength', 'beamDensity', 'cloudShadow',
+      'hazeDensity', 'fogDensity', 'stars',
       'moonAz', 'moonEl', 'moonSize', 'moonIntensity']) {
       if (typeof k[f] === 'number') sky[f] = k[f];
     }
@@ -2197,7 +2226,9 @@ function addKey() {
     f, name: sky.name, moonOn: !!sky.moonOn,
     sunAz: sky.sunAz, sunEl: sky.sunEl, sunSize: sky.sunSize, sunIntensity: sky.sunIntensity,
     cloudCover: sky.cloudCover, cloudSpeed: sky.cloudSpeed || 0,
-    cloudLayer2: sky.cloudLayer2 ?? sky.cloudCover * 0.55,
+    cloudLayer2: sky.cloudLayer2 ?? sky.cloudCover * 0.85,
+    beamStrength: sky.beamStrength ?? 0.35, beamDensity: sky.beamDensity ?? 0.45,
+    cloudShadow: sky.cloudShadow ?? Math.min(0.55, sky.cloudCover * 0.65),
     hazeDensity: sky.hazeDensity, fogDensity: sky.fogDensity ?? sky.hazeDensity,
     stars: sky.stars, moonAz: sky.moonAz, moonEl: sky.moonEl,
     moonSize: sky.moonSize, moonIntensity: sky.moonIntensity,
@@ -2519,7 +2550,7 @@ function openAbout() {
       <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
       <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension <b>.br3.json</b>; binary .br3 files from the 1997 software cannot be opened or saved.</div>
       <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
-      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=6). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
+      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=7). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2845,6 +2876,21 @@ overlay.addEventListener('wheel', (e) => {
 /* =====================================================================
    keyboard & file inputs
    ===================================================================== */
+const heldCamKeys = new Set();
+document.addEventListener('keyup', (e) => {
+  heldCamKeys.delete(e.key.toLowerCase());
+  if (heldCamKeys.size === 0) {
+    clearTimeout(interactionTimers.get('keys'));
+    interactionTimers.delete('keys');
+    endInteractionMode('keys');
+  }
+});
+window.addEventListener('blur', () => {
+  // Never leave interaction mode stuck on focus loss (batch 7).
+  heldCamKeys.clear();
+  clearInteractionTimers();
+  for (const src of [...perf.interacting]) endInteractionMode(src);
+});
 document.addEventListener('keydown', (e) => {
   if ($('modal-layer')?.querySelector('[data-confirm-dialog]')) return; // dialog owns keys
   const tag = (e.target.tagName || '').toLowerCase();
@@ -2884,6 +2930,7 @@ document.addEventListener('keydown', (e) => {
     else if (k === 's') c.lat = clampLat(c.lat - step);
     else if (k === 'q') c.dist = clamp(c.dist * 1.12, 0.5, 40);
     else if (k === 'e') c.dist = clamp(c.dist / 1.12, 0.5, 40);
+    heldCamKeys.add(k);
     pulseInteraction('keys');
     state.maxSamples = previewTarget();
     cameraChanged();
@@ -2914,6 +2961,7 @@ document.addEventListener('keydown', (e) => {
     else if (e.key === 'ArrowDown') { sel.pos[0] -= fwdXZ[0] * step; sel.pos[2] -= fwdXZ[2] * step; }
     else if (e.key === 'ArrowLeft') { sel.pos[0] -= rightXZ[0] * step; sel.pos[2] -= rightXZ[2] * step; }
     else if (e.key === 'ArrowRight') { sel.pos[0] += rightXZ[0] * step; sel.pos[2] += rightXZ[2] * step; }
+    heldCamKeys.add(k);
     pulseInteraction('keys');
     changed();
     if (state.palette === 'edit') renderPalette();

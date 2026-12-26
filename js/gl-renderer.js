@@ -1,6 +1,6 @@
 // WebGL2 progressive ray tracer for the Bryce-style scene.
 // One fullscreen pass accumulates one sample per call.
-import { createGpuTimer } from './perf.js?v=6';
+import { createGpuTimer } from './perf.js?v=7';
 
 export const OBJ = {
   sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
@@ -44,6 +44,64 @@ export function glossCone(roughness) {
   return r * r * 0.45; // quadratic: small roughness stays near-mirror
 }
 
+/* Batch-7 atmosphere/water mirrors of the shader math, so the formulas
+   that QA found too faint are unit-testable without a GPU. Keep the
+   constants in sync with TRACE_FRAG. */
+const clamp01 = (v) => Math.max(0, Math.min(1, Number(v) || 0));
+function smoothstepJS(a, b, x) {
+  const t = Math.max(0, Math.min(1, (x - a) / ((b - a) || 1e-6)));
+  return t * t * (3 - 2 * t);
+}
+/* Shore foam amount at a bed depth (world units under the surface).
+   Batch 6 used a 0.056-wide band at the default 0.55 with breakup
+   averaging ~0.35, so foam peaked near 0.3 under a sky reflection and
+   QA could not distinguish it on software GL — but owner Mac QA then
+   found it clearly visible on a real GPU (patchy band, halo top-down),
+   so batch 7 tunes rather than maximises: moderately wider band,
+   patchier breakup + animated lap stripes to break the halo, and the
+   shader suppresses reflection where foam sits. */
+export function foamAmount(depth, amount, noise = 0.5, lap = 0.5) {
+  const a = clamp01(amount);
+  if (a <= 0 || !(depth > -0.06)) return 0;
+  const width = 0.02 + a * 0.14;
+  const band = 1 - smoothstepJS(0, width, Math.abs(depth + 0.01));
+  const pattern = Math.min(1, smoothstepJS(0.28, 0.72, noise) * 0.65 + clamp01(lap) * 0.35);
+  return Math.min(1, band * pattern * Math.min(1, a * 1.15));
+}
+/* Upper cloud deck alpha for a noise field value. Batch 6 threshold
+   (0.86 - cover*0.5, alpha 0.55) put the default deck (cover 0.22,
+   threshold 0.75) beyond almost all of the fbm field: invisible. */
+export function upperCloudAlpha(field, cover) {
+  if (clamp01(cover) <= 0.001) return 0; // shader gate: uCloudLayer2 > 0.001
+  const th = 0.78 - clamp01(cover) * 0.48;
+  return smoothstepJS(th, th + 0.16, field) * 0.72;
+}
+/* Forward-scattering phase for god rays: modest glow looking away
+   from the sun, strong shafts looking toward it. */
+export function beamPhase(sunDot) {
+  return 0.16 + Math.pow(clamp01(sunDot), 6) * 1.5;
+}
+export function cloudShadowFactor(coverage, strength) {
+  return 1 - clamp01(coverage) * clamp01(strength) * 0.8;
+}
+/* Render-region rectangle (percentages of the full frame, top-left
+   origin as users see it) -> pixel rect + GL fragcoord offset
+   (bottom-left origin). Hostile percentages clamp inside the frame. */
+export function regionRect(fullW, fullH, region = {}) {
+  const W = Math.max(1, Math.round(Number(fullW) || 1));
+  const H = Math.max(1, Math.round(Number(fullH) || 1));
+  const pct = (v, d) => Math.max(0, Math.min(100, Number.isFinite(+v) ? +v : d));
+  const xPct = Math.min(99, pct(region.x, 25));
+  const yPct = Math.min(99, pct(region.y, 25));
+  const wPct = Math.max(1, Math.min(100 - xPct, pct(region.w, 50)));
+  const hPct = Math.max(1, Math.min(100 - yPct, pct(region.h, 50)));
+  const x = Math.min(W - 1, Math.floor(W * xPct / 100));
+  const y = Math.min(H - 1, Math.floor(H * yPct / 100));
+  const w = Math.max(1, Math.min(W - x, Math.round(W * wPct / 100)));
+  const h = Math.max(1, Math.min(H - y, Math.round(H * hPct / 100)));
+  return { x, y, w, h, fullW: W, fullH: H, offsetX: x, offsetY: H - (y + h) };
+}
+
 /* JS mirror of the shader's texture UV mapping (unit local space), so the
    mapping modes are unit-testable without a GPU. ln = local normal. */
 export function textureUV(mode, lp, ln = [0, 1, 0], scale = 1) {
@@ -84,6 +142,8 @@ precision highp sampler2DArray;
 out vec4 outColor;
 
 uniform vec2 uRes;
+uniform vec2 uFullRes; // full frame size when rendering a region (batch 7)
+uniform vec2 uRegionOffset; // fragcoord offset of the region, GL origin
 uniform vec2 uJitter;
 uniform int uSample;
 uniform sampler2D uPrev;
@@ -99,6 +159,9 @@ uniform vec3 uSunDir, uSunColor, uHazeColor, uCloudColor;
 uniform vec3 uMoonDir, uMoonColor;
 uniform float uSunSize, uMoonSize, uHazeDensity, uFogDensity, uCloudCover, uCloudSpeed, uStars, uTime;
 uniform float uCloudLayer2; // upper cloud layer cover 0..1 (batch 6)
+uniform float uBeamStrength; // god-ray strength 0..1 (batch 7)
+uniform float uBeamDensity; // god-ray mist density 0..1
+uniform float uCloudShadow; // cloud shadow strength 0..1
 
 const int MAXOBJ = ${MAXOBJ};
 const int MAXLIGHT = ${MAXLIGHT};
@@ -147,6 +210,49 @@ float fbm2(vec2 p){
   float s = 0.0, a = 0.5;
   for(int i=0;i<5;i++){ s += a*noise2(p); p = p*2.03 + vec2(17.1, 3.7); a *= 0.5; }
   return s;
+}
+/* Octave-limited fbm, renormalised to fbm2's range so coverage
+   thresholds stay put. Cloud shadows/beams use 3+2 octaves at full
+   tier and a single octave while interacting (perf guard, batch 7). */
+float fbm2n(vec2 p, int octaves){
+  float s = 0.0, a = 0.5, norm = 0.0;
+  for(int i=0;i<5;i++){
+    if(i >= octaves) break;
+    s += a*noise2(p); norm += a; p = p*2.03 + vec2(17.1, 3.7); a *= 0.5;
+  }
+  return s / max(norm, 0.001) * 0.96875;
+}
+/* Cloud coverage overhead of a world point, projected along the sun
+   direction onto a cloud plane at y=3. Drives cloud shadows (darken
+   sun light) and god rays (shafts live in the gaps). Pattern scales
+   echo the sky decks; exact registration with the sky image is not
+   claimed. */
+float projectedCloudCoverage(vec3 p){
+  if(uCloudCover <= 0.001 && uCloudLayer2 <= 0.001) return 0.0;
+  if(uSunDir.y < 0.03) return 0.0;
+  float t = (3.0 - p.y) / uSunDir.y;
+  if(t < 0.0) return 0.0;
+  vec3 q = p + uSunDir * t;
+  int oct = uQualityTier == 0 ? 1 : 3;
+  float cov = 0.0;
+  if(uCloudCover > 0.001){
+    vec2 uv = q.xz*0.85 + vec2(4.2, 1.3)
+      + vec2(uTime*uCloudSpeed*0.03, uTime*uCloudSpeed*0.011);
+    float th = 0.80 - uCloudCover*0.46;
+    cov = smoothstep(th, th + 0.22, fbm2n(uv, oct));
+  }
+  if(uCloudLayer2 > 0.001){
+    vec2 uv2 = q.xz*1.55 + vec2(9.7, 5.2)
+      + vec2(-uTime*uCloudSpeed*0.017, uTime*uCloudSpeed*0.006);
+    float th2 = 0.78 - uCloudLayer2*0.48;
+    float cov2 = smoothstep(th2, th2 + 0.16, fbm2n(uv2, uQualityTier == 0 ? 1 : 2)) * 0.85;
+    cov = 1.0 - (1.0 - cov) * (1.0 - cov2);
+  }
+  return clamp(cov, 0.0, 1.0);
+}
+float cloudShadowFactor(vec3 p){
+  if(uCloudShadow <= 0.001) return 1.0;
+  return 1.0 - uCloudShadow * projectedCloudCoverage(p) * 0.8;
 }
 float noise3(vec3 p){
   vec3 i = floor(p), f = fract(p); vec3 u = f*f*(3.0-2.0*f);
@@ -363,14 +469,19 @@ vec3 skyColor(vec3 rd){
     // fbm in skyColor, no ray marching): higher, finer, drifts the
     // other way, tinted toward zenith so it reads as a separate deck.
     // Interaction tier uses single-octave noise instead of fbm2.
-    vec2 cuv2 = rd.xz/(y + 0.34)*3.4 + vec2(9.7, 5.2)
+    // Batch 7 visibility fix: batch-6 threshold (0.86-cover*0.5) sat
+    // beyond almost all of the fbm field at default cover, alpha was
+    // 0.55, and the colour was mostly zenith — QA saw no deck at all.
+    // Lower threshold, larger features, shaded cloud colour, 0.72 alpha.
+    vec2 cuv2 = rd.xz/(y + 0.28)*2.6 + vec2(9.7, 5.2)
       + vec2(-uTime*uCloudSpeed*0.017, uTime*uCloudSpeed*0.006);
-    float c2 = uQualityTier == 0 ? noise2(cuv2*1.7) : fbm2(cuv2);
-    float th2 = 0.86 - uCloudLayer2*0.5;
-    float cov2 = smoothstep(th2, th2 + 0.18, c2);
-    vec3 ccol2 = mix(uSkyZenith, uCloudColor, 0.62);
+    float c2 = uQualityTier == 0 ? noise2(cuv2*1.3) : fbm2(cuv2);
+    float th2 = 0.78 - uCloudLayer2*0.48;
+    float cov2 = smoothstep(th2, th2 + 0.16, c2);
+    vec3 ccol2 = mix(uCloudColor*0.72, uCloudColor*1.08, smoothstep(0.3, 0.9, c2));
+    ccol2 = mix(ccol2, uSkyZenith, 0.18);
     ccol2 += uSunColor * pow(sd, 8.0) * 0.3;
-    col = mix(col, ccol2, cov2 * 0.55 * clamp(y*5.0, 0.0, 1.0));
+    col = mix(col, ccol2, cov2 * 0.72 * clamp(y*5.0, 0.0, 1.0));
   }
   return col;
 }
@@ -379,7 +490,7 @@ vec3 skyColor(vec3 rd){
    below the water plane at this xz, across all terrains (rotation
    ignored, terrains are near-axis-aligned in practice). Returns a
    large depth where no terrain is underneath (open water). */
-float waterDepthAt(vec2 xz, float waterY){
+float terrainBedAt(vec2 xz){
   float bed = -1e5;
   for(int i = 0; i < uNumObj && uNumTer > 0; i++){
     if(uObjType[i] != 11) continue;
@@ -392,6 +503,10 @@ float waterDepthAt(vec2 xz, float waterY){
     if(h < 0.0) continue;
     bed = max(bed, uObjPos[i].y + h * sc.y);
   }
+  return bed;
+}
+float waterDepthAt(vec2 xz, float waterY){
+  float bed = terrainBedAt(xz);
   if(bed < -1e4) return 2.0;
   return waterY - bed;
 }
@@ -552,7 +667,7 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
   vec3 col = emis;
   float ndl = max(dot(n, uSunDir), 0.0);
   if(ndl > 0.0 && dot(uSunColor, uSunColor) > 1e-6){
-    float sh = shadowRay(p + n*0.012, uSunDir, 14.0);
+    float sh = shadowRay(p + n*0.012, uSunDir, 14.0) * cloudShadowFactor(p);
     col += albedo * uSunColor * ndl * sh * diff * (1.0 - metal*0.45);
     vec3 hv = normalize(uSunDir - rd);
     col += uSunColor * pow(max(dot(n, hv), 0.0), mix(10.0, 220.0, spec) * mix(1.0, 0.06, rough)) * spec * sh * (0.25 + metal);
@@ -580,6 +695,37 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
   return col;
 }
 
+/* Volumetric light beams / god rays (batch 7): march the primary ray,
+   accumulating sun light scattered by mist where the cloud decks have
+   gaps along the sun direction and terrain does not block the sample.
+   12 steps full tier, 5 while interacting; per-sample jitter so
+   progressive accumulation smooths the steps. Object occlusion is
+   approximated by terrain only (full shadow rays per step would blow
+   the interaction budget). Returns a scalar multiplier for uSunColor. */
+float volumetricBeams(vec3 ro, vec3 rd, float tmax){
+  if(uBeamStrength <= 0.001 || uSunDir.y < -0.02) return 0.0;
+  float tEnd = min(tmax, 14.0);
+  if(tEnd <= 0.15) return 0.0;
+  int steps = uQualityTier == 0 ? 5 : 12;
+  float dt = (tEnd - 0.1) / float(steps);
+  float jitter = hash12(gl_FragCoord.xy + vec2(float(uSample)*7.31, 3.17));
+  float phase = 0.16 + pow(max(dot(rd, uSunDir), 0.0), 6.0) * 1.5;
+  float mist = 0.3 + 0.7 * clamp(uHazeDensity + uFogDensity*0.5, 0.0, 1.0);
+  float shaft = mix(0.35, 1.0, clamp(uCloudCover + uCloudLayer2, 0.0, 1.0));
+  float sum = 0.0;
+  for(int i = 0; i < 12; i++){
+    if(i >= steps) break;
+    vec3 p = ro + rd * (0.1 + (float(i) + jitter) * dt);
+    float bed = terrainBedAt(p.xz);
+    if(bed > -1e4 && p.y < bed + 0.02) continue;
+    float heightFade = exp(-max(p.y, 0.0) * (1.35 - uBeamDensity*0.9));
+    float gap = 1.0 - projectedCloudCoverage(p) * 0.88;
+    sum += heightFade * mist * gap * shaft * dt;
+  }
+  float densityF = 0.35 + 0.65 * uBeamDensity;
+  return clamp(uBeamStrength * densityF * phase * sum * 0.16, 0.0, 1.2);
+}
+
 // Primary ray + up to two reflection bounces, or refraction through
 // transparent objects (enter, march to exit face, refract out, keep tracing).
 vec3 tracePath(vec3 ro, vec3 rd0){
@@ -587,6 +733,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
   vec3 throughput = vec3(1.0);
   float primaryT = -1.0;
   vec3 rd = rd0;
+  vec3 primaryRo = ro;
   int maxBounce = uQualityTier == 0 ? 2 : 4;
   for(int bounce = 0; bounce < 4; bounce++){
     if(bounce >= maxBounce) break;
@@ -618,19 +765,31 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       float path = clamp(depth / max(abs(rd.y), 0.18), 0.0, 3.0);
       float absorb = 1.0 - exp(-path * uWaterParams.x * 2.6);
       vec3 bodyCol = mix(wcol, uWaterDeepCol, absorb);
-      vec3 wc = bodyCol * (0.18 + 0.32*max(dot(n, uSunDir), 0.0));
+      float csh = cloudShadowFactor(p);
+      vec3 wc = bodyCol * (0.18 + 0.32*max(dot(n, uSunDir), 0.0) * csh);
       vec3 hv = normalize(uSunDir - rd);
-      wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55;
-      if(uWaterParams.y > 0.001 && depth > -0.02){
-        float band = 1.0 - smoothstep(0.0, 0.015 + uWaterParams.y*0.075, depth);
-        float breakup = uQualityTier == 0 ? 0.75
-          : smoothstep(0.32, 0.78, fbm2(p.xz*13.0 + vec2(uTime*0.05, -uTime*0.03)));
-        float foam = band * breakup * clamp(uWaterParams.y*1.6, 0.0, 1.0);
-        vec3 foamCol = mix(vec3(0.75), uCloudColor, 0.35)
-          * (0.35 + 0.5*max(dot(n, uSunDir), 0.0));
-        wc = mix(wc, foamCol, foam);
+      wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55 * csh;
+      // Shore foam (batch 7 tuning; see foamAmount JS mirror): owner
+      // Mac QA found batch-6 foam clearly visible on a real GPU, so
+      // this widens modestly, breaks the top-down halo with patchier
+      // breakup + animated lap stripes, and suppresses reflection
+      // where foam sits. Do not maximise — it was already reading.
+      float foamAmt = 0.0;
+      if(uWaterParams.y > 0.001 && depth > -0.06){
+        float width = 0.02 + uWaterParams.y*0.14;
+        float band = 1.0 - smoothstep(0.0, width, abs(depth + 0.01));
+        float bfield = uQualityTier == 0
+          ? noise2(p.xz*9.0 + vec2(uTime*0.05, -uTime*0.03))
+          : fbm2(p.xz*9.0 + vec2(uTime*0.05, -uTime*0.03));
+        float lap = 0.5 + 0.5*sin(depth*85.0 - uTime*2.2 + bfield*7.0);
+        float pattern = clamp(smoothstep(0.28, 0.72, bfield)*0.65 + lap*0.35, 0.0, 1.0);
+        foamAmt = clamp(band * pattern * clamp(uWaterParams.y*1.15, 0.0, 1.0), 0.0, 1.0);
+        vec3 foamCol = mix(vec3(0.85), uCloudColor, 0.3)
+          * (0.5 + 0.55*max(dot(n, uSunDir), 0.0) * csh);
+        wc = mix(wc, foamCol, foamAmt);
       }
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
+      krw *= 1.0 - foamAmt*0.55;
       accum += throughput * wc * (1.0 - krw);
       if(bounce + 1 < maxBounce){
         rd = glossyReflect(rd, n, uObjRough[obj], float(bounce) + 11.0);
@@ -728,13 +887,14 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     break;
   }
   if(primaryT >= 0.0) accum = fogMix(accum, rd0, primaryT);
+  accum += uSunColor * volumetricBeams(primaryRo, rd0, primaryT >= 0.0 ? primaryT : 14.0);
   return accum;
 }
 
 // ---------- main ----------
 void main(){
-  vec2 frag = gl_FragCoord.xy + uJitter;
-  vec2 uv = (frag - 0.5*uRes)/uRes.y;
+  vec2 frag = gl_FragCoord.xy + uRegionOffset + uJitter;
+  vec2 uv = (frag - 0.5*uFullRes)/uFullRes.y;
   vec3 ro = uCamPos, rd;
   if(uProjMode == 0){
     rd = normalize(uCamFwd + uCamRight*uv.x*2.0*uTanFov + uCamUp*uv.y*2.0*uTanFov);
@@ -751,8 +911,8 @@ void main(){
   } else if(uProjMode == 1){
     float yaw = atan(uCamFwd.x, uCamFwd.z);
     float pitch = asin(clamp(uCamFwd.y, -1.0, 1.0));
-    float lon = yaw + (gl_FragCoord.x/uRes.x - 0.5)*6.2831853;
-    float lat = pitch + (gl_FragCoord.y/uRes.y - 0.5)*3.14159265;
+    float lon = yaw + (frag.x/uFullRes.x - 0.5)*6.2831853;
+    float lat = pitch + (frag.y/uFullRes.y - 0.5)*3.14159265;
     rd = normalize(vec3(cos(lat)*sin(lon), sin(lat), cos(lat)*cos(lon)));
   } else if(uProjMode == 2){
     float theta = length(uv)*2.0*uTanFov;
@@ -870,11 +1030,11 @@ export class BryceRenderer {
     this.disp = this._makeProgram(VERT, DISPLAY_FRAG, 'display');
     this.uniforms = {};
     for (const name of [
-      'uRes', 'uJitter', 'uSample', 'uPrev', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
+      'uRes', 'uFullRes', 'uRegionOffset', 'uJitter', 'uSample', 'uPrev', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanFov', 'uAspect', 'uOrthoSize', 'uProjMode', 'uDofFocus', 'uDofAperture',
       'uSkyZenith', 'uSkyHorizon', 'uSkyGround', 'uSunDir', 'uSunColor', 'uHazeColor', 'uCloudColor',
       'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime', 'uCloudLayer2',
-      'uWaterDeepCol', 'uWaterParams',
+      'uWaterDeepCol', 'uWaterParams', 'uBeamStrength', 'uBeamDensity', 'uCloudShadow',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
       'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uObjTex', 'uTexArray',
       'uLightPos', 'uLightCol', 'uObjRough', 'uQualityTier', 'uNumTer',
@@ -1024,10 +1184,11 @@ export class BryceRenderer {
     this._preview.cur = 0;
   }
 
-  beginOffscreen(w, h) {
+  beginOffscreen(w, h, region = null) {
     this._freeTarget(this._off);
     this._off = this._target(w, h);
     this._off.cur = 0;
+    this._off.region = region; // {fullW,fullH,offsetX,offsetY} or null
   }
 
   /* Visible terrains in scene order, capped at the layer count. This
@@ -1116,6 +1277,8 @@ export class BryceRenderer {
     const w = target.w, h = target.h;
     const aspect = w / h;
     gl.uniform2f(u.uRes, w, h);
+    gl.uniform2f(u.uFullRes, target.region?.fullW || w, target.region?.fullH || h);
+    gl.uniform2f(u.uRegionOffset, target.region?.offsetX || 0, target.region?.offsetY || 0);
     gl.uniform2f(u.uJitter, jitter[0], jitter[1]);
     gl.uniform1i(u.uSample, sampleIndex);
     gl.uniform3f(u.uCamPos, b.eye[0], b.eye[1], b.eye[2]);
@@ -1154,6 +1317,9 @@ export class BryceRenderer {
     gl.uniform1f(u.uFogDensity, sky.fogDensity ?? sky.hazeDensity);
     gl.uniform1f(u.uCloudCover, sky.cloudCover);
     gl.uniform1f(u.uCloudLayer2, Math.max(0, Math.min(1, Number(sky.cloudLayer2) || 0)));
+    gl.uniform1f(u.uBeamStrength, Math.max(0, Math.min(1, Number(sky.beamStrength) || 0)));
+    gl.uniform1f(u.uBeamDensity, Math.max(0, Math.min(1, Number(sky.beamDensity) || 0)));
+    gl.uniform1f(u.uCloudShadow, Math.max(0, Math.min(1, Number(sky.cloudShadow) || 0)));
     gl.uniform1f(u.uCloudSpeed, sky.cloudSpeed || 0);
     gl.uniform1f(u.uTime, (typeof performance !== 'undefined' ? performance.now() : 0) / 1000);
     gl.uniform1f(u.uStars, sky.stars);

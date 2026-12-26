@@ -1,7 +1,7 @@
 # Cloudflare Pages cache policy (batch 3).
 # A phone kept serving the pre-batch-2 build because HTML/JS/CSS were
 # heuristically cached. HTML must always revalidate; JS/CSS revalidate
-# too, and index.html + module imports also carry ?v=6 so a new deploy
+# too, and index.html + module imports also carry ?v=7 so a new deploy
 # gets fresh asset URLs even from a stale cached page.
 /
   Cache-Control: no-cache, must-revalidate

@@ -1,9 +1,9 @@
 // Scene serialization, validation, and share-link encoding. Pure, no DOM.
-import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=6';
+import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=7';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, materialFromPreset, skyFromPreset, hex,
   TEX_MODES, makeGradient, gradientColorAt,
-} from './presets.js?v=6';
+} from './presets.js?v=7';
 
 export const MAX_OBJECTS = 32; // renderer uniform-array limit
 export const MAX_LIGHTS = 4;
@@ -147,8 +147,8 @@ export function sanitizeGradient(raw, fallbackColors) {
 }
 
 export function sanitizeSky(raw) {
-  const sky = Object.assign(skyFromPreset(raw?.name),
-    raw && typeof raw === 'object' ? raw : {});
+  const rawObj = raw && typeof raw === 'object' ? raw : {};
+  const sky = Object.assign(skyFromPreset(raw?.name), rawObj);
   for (const k of ['zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor']) {
     sky[k] = color3(sky[k], skyFromPreset('Blue Skies')[k]);
   }
@@ -163,7 +163,15 @@ export function sanitizeSky(raw) {
   sky.moonOn = !!sky.moonOn;
   sky.cloudCover = clamp(num(sky.cloudCover, 0.4), 0, 1);
   sky.cloudSpeed = clamp(num(sky.cloudSpeed, 0), 0, 1);
-  sky.cloudLayer2 = clamp(num(sky.cloudLayer2, sky.cloudCover * 0.55), 0, 1);
+  // Batch-7 fields: absent in older files, so derive from the file's
+  // own cover/sun instead of inheriting the named preset's values
+  // (a customised legacy sky should not jump to preset beams/shadow).
+  sky.cloudLayer2 = clamp(num(rawObj.cloudLayer2, sky.cloudCover * 0.85), 0, 1);
+  sky.beamStrength = clamp(num(rawObj.beamStrength,
+    sky.sunEl < -2 ? 0 : 0.35), 0, 1);
+  sky.beamDensity = clamp(num(rawObj.beamDensity, 0.45), 0, 1);
+  sky.cloudShadow = clamp(num(rawObj.cloudShadow,
+    Math.min(0.55, sky.cloudCover * 0.65)), 0, 1);
   sky.hazeDensity = clamp(num(sky.hazeDensity, 0.16), 0, 1);
   sky.fogDensity = clamp(num(sky.fogDensity, sky.hazeDensity), 0, 1);
   sky.stars = clamp(num(sky.stars, 0), 0, 1);
@@ -339,6 +347,7 @@ export function sanitizeScene(o) {
     sunAz: [-720, 720], sunEl: [-30, 90], cloudCover: [0, 1],
     hazeDensity: [0, 1], fogDensity: [0, 1],
     sunSize: [0.1, 8], sunIntensity: [0, 8], cloudSpeed: [0, 1], cloudLayer2: [0, 1], stars: [0, 1],
+    beamStrength: [0, 1], beamDensity: [0, 1], cloudShadow: [0, 1],
     moonAz: [-720, 720], moonEl: [-10, 90], moonSize: [0.1, 6], moonIntensity: [0, 6],
     diffuse: [0, 1], transparency: [0, 1], reflection: [0, 1], roughness: [0, 1],
     waterDepth: [0, 1], foam: [0, 1],
@@ -355,6 +364,11 @@ export function sanitizeScene(o) {
         // and evalAnim leaves the live sky colours alone for them.
         if (f === 'name') { if (typeof k[f] === 'string' && k[f]) out[f] = k[f].slice(0, 40); }
         else if (f === 'moonOn') { if (typeof k[f] === 'boolean') out[f] = k[f]; }
+        // Fields added after sky keyframes existed stay absent in legacy
+        // keys, so evalAnim leaves the live values alone instead of
+        // stomping beams/cloud shadow to 0 (same rule as colours).
+        else if (['cloudLayer2', 'beamStrength', 'beamDensity', 'cloudShadow'].includes(f)
+          && k[f] === undefined) { /* absent: leave live sky alone */ }
         else if (['color', 'deepColor', 'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor'].includes(f)) {
           if (Array.isArray(k[f])) out[f] = color3(k[f], [0.75, 0.75, 0.75]);
         }
@@ -380,7 +394,8 @@ export function sanitizeScene(o) {
       camera: cleanKeys(tracks.camera, ['lon', 'lat', 'dist', 'fov', 'target']),
       objects: {},
       sky: cleanKeys(tracks.sky, ['name', 'moonOn', 'sunAz', 'sunEl', 'sunSize', 'sunIntensity',
-        'cloudCover', 'cloudSpeed', 'cloudLayer2', 'hazeDensity', 'fogDensity', 'stars',
+        'cloudCover', 'cloudSpeed', 'cloudLayer2', 'beamStrength', 'beamDensity', 'cloudShadow',
+        'hazeDensity', 'fogDensity', 'stars',
         'moonAz', 'moonEl', 'moonSize', 'moonIntensity',
         'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor']),
       materials: {},

@@ -32,7 +32,9 @@ export function sanitizePerfSettings(raw) {
 
 export function createPerfState() {
   return {
-    emaPassMs: 0,        // EMA of one previewSample pass (GPU time)
+    emaPassMs: 0,        // EMA of one full-tier preview pass (GPU time)
+    emaInteractMs: 0,    // EMA of interaction-tier passes (cheaper: not
+                         // comparable, kept separate batch 7)
     lastPassMs: 0,
     passes: 0,
     sppRate: 0,          // EMA samples/sec while refining
@@ -45,21 +47,32 @@ export function createPerfState() {
   };
 }
 
-export function notePassTime(perf, ms, source) {
+export function notePassTime(perf, ms, source, opts = {}) {
   if (!Number.isFinite(ms) || ms < 0) return perf.emaPassMs;
   const capped = Math.min(ms, 1000); // tab-switch hiccups must not poison EMA
   perf.lastPassMs = capped;
   if (source === 'gpu' || source === 'sync') perf.timingSource = source;
+  if (capped > 0) {
+    const rate = 1000 / capped;
+    // Owner QA batch 6: meter swung 8.3-51 ms idle. Heavier smoothing
+    // (alpha 0.18 -> 0.08, spp/s 0.2 -> 0.08) after calibration.
+    perf.sppRate = perf.sppRate === 0 ? rate : perf.sppRate * 0.92 + rate * 0.08;
+  }
+  if (opts.interacting) {
+    // Interaction passes run at reduced res + cheaper shader tier:
+    // feeding them into the full-tier EMA made Auto scale UP while
+    // dragging, then overshoot on release (owner: 1019px, 51 ms).
+    perf.sinceAdjust++; // cooldown counts interaction passes too
+    const a = perf.emaInteractMs === 0 ? 1 : 0.12;
+    perf.emaInteractMs = perf.emaInteractMs * (1 - a) + capped * a;
+    return perf.emaInteractMs;
+  }
   perf.passes++;
   perf.sinceAdjust++;
   // First samples weigh more so first-load calibration converges fast.
-  const alpha = perf.passes <= 4 ? 0.5 : 0.18;
+  const alpha = perf.passes <= 4 ? 0.5 : 0.08;
   perf.emaPassMs = perf.emaPassMs === 0 ? capped
     : perf.emaPassMs * (1 - alpha) + capped * alpha;
-  if (capped > 0) {
-    const rate = 1000 / capped;
-    perf.sppRate = perf.sppRate === 0 ? rate : perf.sppRate * 0.8 + rate * 0.2;
-  }
   return perf.emaPassMs;
 }
 
@@ -71,21 +84,31 @@ export function notePassTime(perf, ms, source) {
    shrinks below the user ceiling (<=1), never above it. */
 export function adaptScale(perf, { targetMs = perf.targetMs || 16.7, interacting = false } = {}) {
   if (!perf.emaPassMs || perf.passes < 3) return perf.autoScale;
-  if (perf.sinceAdjust < 6) return perf.autoScale;
-  const ratio = perf.emaPassMs / targetMs;
-  // Idle refinement may run slower passes (it is progressive), but a
-  // very slow pass still hurts slider feedback between gestures.
+  if (perf.sinceAdjust < 12) return perf.autoScale; // longer cooldown (batch 7)
+  // While interacting, judge by interaction-tier passes (owner drag:
+  // 5-10 ms = healthy); the full-tier EMA (31 ms) would shrink the
+  // scale mid-drag for no reason. Idle judges full-tier passes.
+  const refMs = interacting
+    ? (perf.emaInteractMs || perf.emaPassMs * 0.38)
+    : perf.emaPassMs;
+  const ratio = refMs / targetMs;
+  // Idle refinement may run slower passes (it is progressive): owner
+  // Mac idles ~34 ms at 755px and refines in ~0.35 s, which is fine;
+  // only shrink idle when passes are truly heavy. Scale UP only from
+  // idle full-tier readings, in small steps — never while interacting
+  // (cheap interaction passes caused release overshoot, batch-6 QA).
   const hi = interacting ? 1.3 : 2.6;
-  const lo = interacting ? 0.45 : 0.3;
+  const lo = 0.55;
   let next = perf.autoScale;
   if (ratio > hi) {
-    next = perf.autoScale * clamp(Math.sqrt(1 / ratio), 0.65, 0.92);
-  } else if (ratio < lo && perf.autoScale < 1) {
-    next = perf.autoScale * clamp(Math.sqrt(lo / Math.max(ratio, 0.05)), 1.05, 1.35);
+    next = perf.autoScale * clamp(Math.sqrt(1 / ratio), 0.7, 0.92);
+  } else if (!interacting && ratio < lo && perf.autoScale < 1) {
+    next = perf.autoScale * clamp(Math.sqrt(lo / Math.max(ratio, 0.05)), 1.04, 1.12);
   }
   next = clamp(next, 0.25, 1);
-  // Ignore sub-4% wiggles: resizing the canvas costs a realloc + reset.
-  if (Math.abs(next - perf.autoScale) / perf.autoScale < 0.04) return perf.autoScale;
+  // Ignore sub-6% wiggles: resizing the canvas costs a realloc + reset
+  // and made the idle resolution swing 301-1050px in owner QA.
+  if (Math.abs(next - perf.autoScale) / perf.autoScale < 0.06) return perf.autoScale;
   perf.autoScale = next;
   perf.sinceAdjust = 0;
   return perf.autoScale;
@@ -98,7 +121,8 @@ export function interactionCaps(perf) {
   // Keep batch-5 QA-proven 0.62 scale / 2 spp; drop to 0.5 / 1 spp only
   // when a pass is well over the frame budget (28 ms at 60 fps target,
   // ~57 ms at the 30 fps phone target).
-  const slow = perf.emaPassMs > (perf.targetMs || 16.7) * 1.7;
+  const refMs = perf.emaInteractMs || perf.emaPassMs;
+  const slow = refMs > (perf.targetMs || 16.7) * 1.7;
   return {
     maxSamples: slow ? 1 : 2,
     scaleFactor: slow ? 0.5 : 0.62,
@@ -131,16 +155,18 @@ export function calibrateFromBenchmark(perf, targetMs = perf.targetMs || 16.7) {
 
 /* Estimated interaction frame rate from GPU pass time: one pass per
    frame while dragging (capped at display-ish 120). */
-export function fpsEstimate(perf) {
-  if (!perf.emaPassMs) return 0;
-  return Math.min(120, 1000 / perf.emaPassMs);
+export function fpsEstimate(perf, interacting = false) {
+  const ms = interacting && perf.emaInteractMs ? perf.emaInteractMs : perf.emaPassMs;
+  if (!ms) return 0;
+  return Math.min(120, 1000 / ms);
 }
 
 export function formatPerfMeter(perf, w, h, interacting) {
-  if (!perf.emaPassMs) return '';
-  const ms = perf.emaPassMs < 10 ? perf.emaPassMs.toFixed(1) : Math.round(perf.emaPassMs);
+  const ema = interacting && perf.emaInteractMs ? perf.emaInteractMs : perf.emaPassMs;
+  if (!ema) return '';
+  const ms = ema < 10 ? ema.toFixed(1) : Math.round(ema);
   const src = perf.timingSource ? ` (${perf.timingSource})` : '';
-  const fps = fpsEstimate(perf);
+  const fps = fpsEstimate(perf, interacting);
   const fpsTxt = fps ? ` · ~${fps >= 10 ? Math.round(fps) : fps.toFixed(1)} fps` : '';
   const rate = perf.sppRate ? ` · ${perf.sppRate >= 10 ? Math.round(perf.sppRate) : perf.sppRate.toFixed(1)} spp/s` : '';
   return `${ms} ms/pass${src} · ${w}×${h}${fpsTxt}${rate}${interacting ? ' · fast' : ''}`;

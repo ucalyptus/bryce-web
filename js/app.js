@@ -1,30 +1,35 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js?v=4';
+} from './terrain.js?v=5';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
   skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
   hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js?v=4';
+} from './presets.js?v=5';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
   orbitDegreesPerPixel, clampLat,
-} from './gl-renderer.js?v=4';
+} from './gl-renderer.js?v=5';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
   MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
-} from './scene-io.js?v=4';
+} from './scene-io.js?v=5';
+import {
+  createPerfState, notePassTime, adaptScale, interactionCaps,
+  beginInteraction, endInteraction, isInteracting,
+  calibrateFromBenchmark, sanitizePerfSettings, formatPerfMeter,
+} from './perf.js?v=5';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const BUILD_LABEL = 'Batch 4'; // keep in sync with ?v= asset URLs
+export const BUILD_LABEL = 'Batch 5'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -35,6 +40,8 @@ const state = {
   maxSamples: 32,
   quality: 24,
   previewScale: 1,
+  previewAuto: true,
+  perfMeter: true,
   snap: false,
   dirty: false,
   busy: false,
@@ -42,6 +49,24 @@ const state = {
   undo: [],
   redo: [],
 };
+
+/* Perf settings persist locally (not in scene files). */
+const perfSettings = (() => {
+  try { return sanitizePerfSettings(JSON.parse(localStorage.getItem('bryce-web-perf') || 'null')); }
+  catch { return sanitizePerfSettings(null); }
+})();
+state.previewAuto = perfSettings.auto;
+state.previewScale = perfSettings.scale;
+state.perfMeter = perfSettings.meter;
+function savePerfSettings() {
+  try {
+    localStorage.setItem('bryce-web-perf', JSON.stringify({
+      auto: state.previewAuto, scale: state.previewScale, meter: state.perfMeter,
+    }));
+  } catch { /* private mode */ }
+}
+const perf = createPerfState();
+let lastActivityAt = performance.now();
 
 const canvas = $('gl');
 const overlay = $('overlay');
@@ -203,8 +228,39 @@ function scheduleAutosave() {
 /* Progressive preview always refines to the Quality setting, even on
    software GL (batch-2 QA: preview stuck at 2 spp after orbiting).
    Software GL just takes one sample per frame instead of a time budget. */
-function previewTarget() { return Math.max(1, state.quality); }
+function previewTarget() {
+  // Interaction cap is temporary: endInteractionMode restores Quality,
+  // so the preview can never stick at the cap (batch-2 regression).
+  if (isInteracting(perf) && !scene.anim.playing) return interactionCaps(perf).maxSamples;
+  return Math.max(1, state.quality);
+}
+function beginInteractionMode(source) {
+  lastActivityAt = performance.now();
+  if (beginInteraction(perf, source)) {
+    resizeViewport(); // smaller internal canvas while dragging/scrubbing
+    state.maxSamples = previewTarget();
+    touch();
+  }
+}
+function endInteractionMode(source) {
+  lastActivityAt = performance.now();
+  if (endInteraction(perf, source)) {
+    resizeViewport(); // restore full/adaptive scale
+    if (!scene.anim.playing) state.maxSamples = Math.max(1, state.quality);
+    touch(); // refine to Quality from the interaction cap
+  }
+}
+let interactionDebounce = 0;
+function pulseInteraction(source, ms = 220) {
+  // Wheel / keyboard / slider-arrow gestures have no pointerup: enter
+  // interaction mode now, leave it shortly after the last event.
+  beginInteractionMode(source);
+  clearTimeout(interactionDebounce);
+  interactionDebounce = setTimeout(() => endInteractionMode(source), ms);
+}
 function changed() {
+  lastActivityAt = performance.now();
+  if (state.previewAuto) resizeViewport(); // apply any pending adaptive scale
   if (!scene.anim.playing) state.maxSamples = previewTarget();
   state.dirty = true;
   scheduleAutosave();
@@ -213,6 +269,8 @@ function changed() {
 function renderToViewport() {
   if (!renderer) { toast('WebGL 2 is not available, cannot render'); return; }
   if (state.displayMode === 'wireframe') setDisplayMode('bitmap');
+  perf.interacting.clear(); // explicit Render always runs full quality/scale
+  resizeViewport();
   state.maxSamples = Math.max(1, state.quality);
   resetFlag = true;
   sampleIdx = 0;
@@ -222,9 +280,10 @@ function renderToViewport() {
 function loop() {
   rafId = 0;
   if (state.busy) return;
+  if (typeof document !== 'undefined' && document.hidden) return; // resume on visibilitychange
   if (resetFlag) { resetFlag = false; sampleIdx = 0; }
   if (state.displayMode === 'wireframe') {
-    if (renderer) drawOverlay(); else drawOverlay();
+    drawOverlay();
     updateStatus();
     return;
   }
@@ -232,21 +291,45 @@ function loop() {
   const maxS = Math.max(1, state.maxSamples);
   if (sampleIdx < maxS) {
     const t0 = performance.now();
+    const budget = isInteracting(perf) ? 8 : 10;
     try {
       do {
-        renderer.previewSample(scene, sampleIdx, sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx));
+        const p0 = performance.now();
+        renderer.previewSample(scene, sampleIdx, sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx),
+          isInteracting(perf) ? 0 : 1);
+        notePassTime(perf, performance.now() - p0);
         sampleIdx++;
-      } while (sampleIdx < maxS && !isSoftware && performance.now() - t0 < 10);
+      } while (sampleIdx < maxS && !isSoftware && performance.now() - t0 < budget);
     } catch (err) {
       console.error(err);
       return;
     }
+    // First-load calibration + adaptive scale (auto mode only). Applying
+    // a new scale resizes the canvas, so do it while interacting (reset
+    // is already happening per move) or right after calibration; idle
+    // changes apply on the next changed() instead of restarting refine.
+    if (state.previewAuto && !isSoftware) {
+      if (!perf.benchmarked && perf.passes >= 4) {
+        const before = perf.autoScale;
+        calibrateFromBenchmark(perf);
+        if (perf.autoScale !== before) { resizeViewport(); resetFlag = true; }
+      } else if (isInteracting(perf)) {
+        const before = perf.autoScale;
+        adaptScale(perf, { interacting: true });
+        if (perf.autoScale !== before) resizeViewport();
+      } else {
+        adaptScale(perf, { interacting: false });
+      }
+    }
     drawOverlay();
     updateStatus();
     if (sampleIdx < maxS) rafId = requestAnimationFrame(loop);
-    else if (scene.sky.cloudSpeed > 0 && !scene.anim.playing) {
-      // drifting clouds: keep re-rendering at preview depth
-      state.maxSamples = Math.min(previewTarget(), 8);
+    else if (scene.sky.cloudSpeed > 0 && !scene.anim.playing && !isInteracting(perf)
+      && performance.now() - lastActivityAt < 30000) {
+      // Drifting clouds re-render at preview depth, but only while the
+      // tab is visible (checked above) and for 30 s after last activity:
+      // no permanent idle GPU burn. Any edit/drag resumes it.
+      state.maxSamples = Math.min(Math.max(1, state.quality), 8);
       resetFlag = true;
       rafId = requestAnimationFrame(loop);
     }
@@ -269,7 +352,8 @@ function updateStatus() {
   const ready = rendering ? `Rendering ${sampleIdx}/${state.maxSamples}` : 'Ready';
   left.textContent = `${ready} · ${scene.objects.length} object${scene.objects.length === 1 ? '' : 's'}${suffix} · ${state.displayMode === 'bitmap' ? 'Bitmap' : state.displayMode === 'wireframe' ? 'Wireframe' : 'Wireframe/Bitmap'}${capWarn}`;
   const c = scene.camera;
-  right.textContent = `${BUILD_LABEL} · lon ${c.lon.toFixed(0)}° lat ${c.lat.toFixed(0)}° dist ${c.dist.toFixed(2)} · ${sampleIdx} spp`;
+  const meter = state.perfMeter ? formatPerfMeter(perf, canvas.width, canvas.height, isInteracting(perf)) : '';
+  right.textContent = `${BUILD_LABEL} · lon ${c.lon.toFixed(0)}° lat ${c.lat.toFixed(0)}° dist ${c.dist.toFixed(2)} · ${sampleIdx} spp${meter ? ' · ' + meter : ''}`;
   if (rendering) { badge.hidden = false; badge.textContent = `Rendering ${sampleIdx}/${state.maxSamples} spp`; }
   else badge.hidden = true;
 }
@@ -288,8 +372,14 @@ function resizeViewport() {
   box.style.width = Math.max(48, Math.floor(w)) + 'px';
   box.style.height = Math.max(36, Math.floor(h)) + 'px';
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  // keep the preview cheap; the raytracer runs per pixel
-  const factor = (isSoftware ? 0.28 : Math.min(1, 700 / Math.max(1, w))) * state.previewScale;
+  // Keep the preview cheap; the raytracer runs per pixel. Batch 5:
+  // user scale is the ceiling, adaptive autoScale shrinks below it when
+  // measured passes are slow, interaction mode shrinks further while
+  // dragging/scrubbing and restores on release.
+  const autoF = state.previewAuto && !isSoftware ? perf.autoScale : 1;
+  const interF = isInteracting(perf) ? interactionCaps(perf).scaleFactor : 1;
+  const factor = (isSoftware ? 0.28 : Math.min(1, 700 / Math.max(1, w)))
+    * state.previewScale * autoF * interF;
   const pw = Math.max(120, Math.round(w * dpr * factor));
   const ph = Math.max(90, Math.round(h * dpr * factor));
   if (canvas.width !== pw || canvas.height !== ph) {
@@ -506,8 +596,21 @@ function drawSelectionBox(ctx, o, proj, sc) {
   }
   ctx.restore();
 }
+let overlayKey = '';
 function drawOverlay() {
   if (!overlay) return;
+  // Overlay (grid/selection/navigator) does not depend on sample count:
+  // skip the 2D redraw on refine frames where camera/selection/objects
+  // are unchanged (batch 5 idle/refine cost).
+  const c = scene.camera;
+  const key = [state.displayMode, overlay.width, overlay.height,
+    c.lon.toFixed(2), c.lat.toFixed(2), c.dist.toFixed(3), c.mode,
+    c.target.map((v) => v.toFixed(3)).join(','),
+    state.selected,
+    scene.objects.map((o) => o.visible === false ? '' : o.pos.map((v) => v.toFixed(2)).join(',')).join(';'),
+  ].join('|');
+  if (key === overlayKey) return;
+  overlayKey = key;
   const ctx = overlay.getContext('2d');
   const W = overlay.width, H = overlay.height;
   if (!W || !H) return;
@@ -1349,10 +1452,13 @@ function renderControl(body) {
     .map(([lbl, m]) => `<button class="btn small ${state.displayMode === m ? 'pressed' : ''}" data-displaymode="${m}">${lbl}</button>`).join('')}
     <span class="hint">Esc cycles</span></div>
   <div class="row"><span>Preview</span><select id="preview-scale" style="width:auto">
-    <option value="0.5" ${state.previewScale === 0.5 ? 'selected' : ''}>Fast (½ res)</option>
-    <option value="1" ${state.previewScale === 1 ? 'selected' : ''}>Normal</option>
-    <option value="1.6" ${state.previewScale === 1.6 ? 'selected' : ''}>Sharp (1.6×)</option>
-  </select></div>
+    <option value="auto" ${state.previewAuto ? 'selected' : ''}>Auto (adaptive)</option>
+    <option value="0.5" ${!state.previewAuto && state.previewScale === 0.5 ? 'selected' : ''}>Fast (½ res)</option>
+    <option value="1" ${!state.previewAuto && state.previewScale === 1 ? 'selected' : ''}>Normal</option>
+    <option value="1.6" ${!state.previewAuto && state.previewScale === 1.6 ? 'selected' : ''}>Sharp (1.6×)</option>
+  </select>
+  <label class="hint"><input type="checkbox" id="perf-meter" ${state.perfMeter ? 'checked' : ''}> perf meter</label></div>
+  <div class="hint">Auto measures each preview pass and shrinks the internal resolution (never above Normal) so dragging stays smooth; while you drag or scrub it drops further and refines back to Quality on release. Status bar shows ms/pass + internal resolution.</div>
   ${range('Exposure', 'data-exposure', 'exposure', scene.exposure ?? 1.3, 0.2, 3, 0.05, 2)}
   <div class="section-title">Render</div>
   <div class="row"><span>Quality</span><select id="render-quality" style="width:auto">
@@ -1443,9 +1549,23 @@ function renderControl(body) {
     applyDoc(w, h);
   };
   body.querySelector('#preview-scale').onchange = (e) => {
-    state.previewScale = +e.target.value;
+    if (e.target.value === 'auto') {
+      state.previewAuto = true;
+      state.previewScale = 1; // Auto ceiling is Normal; Fast/Sharp are manual
+      perf.benchmarked = false; // recalibrate at the new ceiling
+      perf.passes = 0; perf.emaPassMs = 0;
+    } else {
+      state.previewAuto = false;
+      state.previewScale = +e.target.value;
+    }
+    savePerfSettings();
     resizeViewport();
     changed();
+  };
+  body.querySelector('#perf-meter').onchange = (e) => {
+    state.perfMeter = e.target.checked;
+    savePerfSettings();
+    updateStatus();
   };
   body.querySelectorAll('input[data-exposure]').forEach((inp) => {
     inp.addEventListener('input', () => {
@@ -2477,7 +2597,11 @@ function buildTimeline() {
     <span class="hint">${scene.anim.fps} fps</span>`;
   tl.querySelector('#tl-play').onclick = togglePlay;
   const sl = tl.querySelector('#tl-slider');
+  sl.addEventListener('pointerdown', () => beginInteractionMode('timeline'));
+  sl.addEventListener('pointerup', () => endInteractionMode('timeline'));
+  sl.addEventListener('pointercancel', () => endInteractionMode('timeline'));
   sl.oninput = () => {
+    if (!perf.interacting.has('timeline')) pulseInteraction('timeline');
     if (scene.anim.playing) { scene.anim.playing = false; }
     scene.anim.frame = +sl.value;
     evalAnim(scene.anim.frame);
@@ -2500,6 +2624,7 @@ const activePointers = new Map();
 let pinch = null;
 overlay.addEventListener('pointerdown', (e) => {
   if (state.busy) return;
+  beginInteractionMode('viewport');
   overlay.setPointerCapture && overlay.setPointerCapture(e.pointerId);
   activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (activePointers.size === 2) {
@@ -2616,6 +2741,7 @@ overlay.addEventListener('pointermove', (e) => {
 });
 function endDrag(e) {
   activePointers.delete(e.pointerId);
+  if (activePointers.size === 0) endInteractionMode('viewport');
   if (activePointers.size < 2) pinch = null;
   if (!drag) { if (pinch === null) changed(); return; }
   const d = drag;
@@ -2636,6 +2762,7 @@ overlay.addEventListener('contextmenu', (e) => e.preventDefault());
 overlay.addEventListener('wheel', (e) => {
   e.preventDefault();
   if (state.busy) return;
+  pulseInteraction('wheel', 180);
   scene.camera.dist = clamp(scene.camera.dist * Math.exp(e.deltaY * 0.0012), 0.5, 40);
   state.maxSamples = previewTarget();
   touch();
@@ -2682,6 +2809,7 @@ document.addEventListener('keydown', (e) => {
     else if (k === 's') c.lat = clampLat(c.lat - step);
     else if (k === 'q') c.dist = clamp(c.dist * 1.12, 0.5, 40);
     else if (k === 'e') c.dist = clamp(c.dist / 1.12, 0.5, 40);
+    pulseInteraction('keys');
     state.maxSamples = previewTarget();
     changed();
     return;
@@ -2711,6 +2839,7 @@ document.addEventListener('keydown', (e) => {
     else if (e.key === 'ArrowDown') { sel.pos[0] -= fwdXZ[0] * step; sel.pos[2] -= fwdXZ[2] * step; }
     else if (e.key === 'ArrowLeft') { sel.pos[0] -= rightXZ[0] * step; sel.pos[2] -= rightXZ[2] * step; }
     else if (e.key === 'ArrowRight') { sel.pos[0] += rightXZ[0] * step; sel.pos[2] += rightXZ[2] * step; }
+    pulseInteraction('keys');
     changed();
     if (state.palette === 'edit') renderPalette();
   }
@@ -2772,11 +2901,37 @@ async function boot() {
     setPalette(TABS[(i + 1) % TABS.length][0]);
   });
   // slider/color gesture undo (palette + dialogs)
+  let sliderPointer = false;
   for (const host of [$('palette-body'), $('modal-layer')]) {
     host.addEventListener('pointerdown', beginEditCapture, true);
     host.addEventListener('focusin', beginEditCapture, true);
     host.addEventListener('change', endEditCapture, true);
+    // Interaction mode while scrubbing sliders / colour pickers: lower
+    // internal resolution + 1-2 spp cap, refine on release (batch 5).
+    host.addEventListener('pointerdown', (e) => {
+      if (e.target && e.target.tagName === 'INPUT'
+        && (e.target.type === 'range' || e.target.type === 'color')) {
+        sliderPointer = true;
+        beginInteractionMode('slider');
+      }
+    }, true);
+    host.addEventListener('input', (e) => {
+      // keyboard arrow scrubbing has no pointerup: pulse instead
+      if (!sliderPointer && e.target && e.target.tagName === 'INPUT'
+        && e.target.type === 'range') pulseInteraction('slider');
+    }, true);
+    host.addEventListener('change', () => {
+      if (!sliderPointer) endInteractionMode('slider');
+    }, true);
   }
+  const endSlider = () => {
+    if (sliderPointer) { sliderPointer = false; endInteractionMode('slider'); }
+  };
+  window.addEventListener('pointerup', endSlider, true);
+  window.addEventListener('pointercancel', endSlider, true);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) touch(); // resume paused preview/cloud drift
+  });
   // drag & drop scenes / heightmap images
   const dropHint = $('drop-hint');
   window.addEventListener('dragover', (e) => {
@@ -2875,5 +3030,5 @@ boot();
 // expose for debugging / tests in browser console
 window.bryce = {
   get scene() { return scene; }, set scene(v) { scene = v; },
-  state, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, deleteKeyAt, jumpToFrame, keySummaryText, changed, loadDemo, surpriseMe,
+  state, perf, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, deleteKeyAt, jumpToFrame, keySummaryText, changed, loadDemo, surpriseMe,
 };

@@ -91,6 +91,7 @@ uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd;
 uniform float uTanFov, uAspect, uOrthoSize;
 uniform int uProjMode;
 uniform float uDofFocus, uDofAperture;
+uniform int uQualityTier; // 1 = full/final, 0 = interaction (batch 5)
 
 uniform vec3 uSkyZenith, uSkyHorizon, uSkyGround;
 uniform vec3 uSunDir, uSunColor, uHazeColor, uCloudColor;
@@ -119,6 +120,7 @@ uniform vec3 uLightPos[MAXLIGHT];
 uniform vec3 uLightCol[MAXLIGHT];
 
 uniform int uWaterIdx;
+uniform int uNumTer;
 uniform int uObjTerLayer[MAXOBJ]; // heightmap layer per object, -1 = none
 const int MAXTER = ${MAX_TERRAINS};
 const int MAXGRAD = ${MAX_GRADIENT_STOPS};
@@ -222,6 +224,15 @@ float mapSDF(vec3 p, out int hitObj, bool forShadow){
     int t = uObjType[i];
     if(t == 10 || t == 11 || t == 12) continue; // light/terrain/water handled separately
     if(forShadow && (uObjFlags[i] & 1) == 0) continue;
+    // Bounding-sphere early-out (batch 5): every unit shape fits in
+    // length(scale)*1.3, so if even that bound is farther than the
+    // current best union distance, objDist cannot change the result.
+    // Skips the rock fbm3 / tree cones for most steps. Boolean ops
+    // (subtract/intersect) always evaluate: they need the true value.
+    if(uObjOp[i] == 0 && d < 1e8){
+      float bound = length(p - uObjPos[i]) - length(uObjScale[i]) * 1.3;
+      if(bound > d) continue;
+    }
     vec3 q = uObjInvRot[i] * (p - uObjPos[i]);
     q /= uObjScale[i];
     float di = objDist(i, q) * min(min(uObjScale[i].x, uObjScale[i].y), uObjScale[i].z);
@@ -284,7 +295,9 @@ bool traceTerrain(vec3 ro, vec3 rd, float tmax, int obj, out float tHit){
   float tf = min(min(tbg.x, tbg.y), min(tbg.z, tmax));
   if(tn > tf) return false;
   float t = tn;
+  int maxSteps = uQualityTier == 0 ? 48 : 96;
   for(int i = 0; i < 96; i++){
+    if(i >= maxSteps) break;
     vec3 p = lro + lrd*t;
     float h = terHeightLocal(layer, p.xz);
     if(h < 0.0) { t += 0.01; if(t > tf) break; continue; }
@@ -349,7 +362,9 @@ void sceneHit(vec3 ro, vec3 rd, out float tOut, out int objOut, out int kindOut)
   tOut = 1e9; objOut = -1; kindOut = 0;
   float t = 0.04;
   int oid = -1;
+  int maxSteps = uQualityTier == 0 ? 64 : 96;
   for(int i = 0; i < 96; i++){
+    if(i >= maxSteps) break;
     vec3 p = ro + rd*t;
     int id;
     float d = mapSDF(p, id, false);
@@ -361,7 +376,7 @@ void sceneHit(vec3 ro, vec3 rd, out float tOut, out int objOut, out int kindOut)
     if(t > 32.0) break;
   }
   if(oid >= 0){ objOut = oid; kindOut = 1; }
-  for(int i = 0; i < uNumObj; i++){
+  for(int i = 0; i < uNumObj && uNumTer > 0; i++){
     if(uObjType[i] != 11) continue;
     float tt;
     if(traceTerrain(ro, rd, tOut, i, tt) && tt < tOut){ tOut = tt; objOut = i; kindOut = 2; }
@@ -377,11 +392,13 @@ void sceneHit(vec3 ro, vec3 rd, out float tOut, out int objOut, out int kindOut)
 
 float shadowRay(vec3 p, vec3 l, float maxd){
   float res = 1.0, t = 0.03;
+  int maxSteps = uQualityTier == 0 ? 12 : 20;
   for(int i = 0; i < 20; i++){
+    if(i >= maxSteps) break;
     vec3 q = p + l*t;
     int id;
     float d = mapSDF(q, id, true);
-    for(int ti = 0; ti < uNumObj; ti++){
+    for(int ti = 0; ti < uNumObj && uNumTer > 0; ti++){
       if(uObjType[ti] != 11) continue;
       mat3 invR = uObjInvRot[ti];
       vec3 sc = uObjScale[ti];
@@ -487,18 +504,22 @@ vec3 glossyReflect(vec3 rd, vec3 n, float rough, float seed){
   return dot(d, n) > 0.02 ? d : r;
 }
 
+// Ambient sky is view-independent: main() fills these once per pixel
+// instead of lightSurface re-running skyColor (cloud fbm) per bounce.
+vec3 gSkyAmbTop;
+vec3 gSkyAmbBottom;
 vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 emis, float rough){
   float diff = m1.x, amb = m1.y, spec = m1.z, metal = m1.w;
   vec3 col = emis;
   float ndl = max(dot(n, uSunDir), 0.0);
-  if(ndl > 0.0){
+  if(ndl > 0.0 && dot(uSunColor, uSunColor) > 1e-6){
     float sh = shadowRay(p + n*0.012, uSunDir, 14.0);
     col += albedo * uSunColor * ndl * sh * diff * (1.0 - metal*0.45);
     vec3 hv = normalize(uSunDir - rd);
     col += uSunColor * pow(max(dot(n, hv), 0.0), mix(10.0, 220.0, spec) * mix(1.0, 0.06, rough)) * spec * sh * (0.25 + metal);
   }
   float ndm = max(dot(n, uMoonDir), 0.0);
-  if(ndm > 0.0 && uMoonSize > 0.0001){
+  if(ndm > 0.0 && uMoonSize > 0.0001 && dot(uMoonColor, uMoonColor) > 1e-6){
     float shm = shadowRay(p + n*0.012, uMoonDir, 14.0);
     col += albedo * uMoonColor * ndm * shm * diff * 0.7;
   }
@@ -515,9 +536,7 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
       col += uLightCol[i] * pow(max(dot(n, hv), 0.0), 70.0 * mix(1.0, 0.06, rough)) * spec * att * shl;
     }
   }
-  vec3 skyAmb = skyColor(vec3(0.0, 1.0, 0.0));
-  vec3 gndAmb = skyColor(vec3(0.0, -1.0, 0.0));
-  vec3 ambc = mix(gndAmb, skyAmb, n.y*0.5 + 0.5);
+  vec3 ambc = mix(gSkyAmbBottom, gSkyAmbTop, n.y*0.5 + 0.5);
   col += albedo * ambc * (0.12 + amb*0.75);
   return col;
 }
@@ -529,7 +548,9 @@ vec3 tracePath(vec3 ro, vec3 rd0){
   vec3 throughput = vec3(1.0);
   float primaryT = -1.0;
   vec3 rd = rd0;
+  int maxBounce = uQualityTier == 0 ? 2 : 4;
   for(int bounce = 0; bounce < 4; bounce++){
+    if(bounce >= maxBounce) break;
     float t; int obj, kind;
     sceneHit(ro, rd, t, obj, kind);
     if(kind == 0){
@@ -554,7 +575,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55;
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
       accum += throughput * wc * (1.0 - krw);
-      if(bounce < 3){
+      if(bounce + 1 < maxBounce){
         rd = glossyReflect(rd, n, uObjRough[obj], float(bounce) + 11.0);
         ro = p + vec3(0.0, 0.02, 0.0);
         throughput *= krw;
@@ -599,7 +620,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     }
     vec3 direct = lightSurface(p, n, rd, albedo, m1, m2, emis, uObjRough[obj]);
     float trans = max(m2.y, 1.0 - texAlpha);
-    if(texAlpha < 0.999 && m2.y < 0.02 && bounce < 3){
+    if(texAlpha < 0.999 && m2.y < 0.02 && bounce + 1 < maxBounce){
       // alpha cutout (picture object / leaf texture): composite over
       // whatever is behind, no refraction bend, no tint wash.
       if(texAlpha > 0.001) accum += throughput * direct * texAlpha;
@@ -608,7 +629,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       ro = p + rd*0.012;
       continue;
     }
-    if(trans > 0.002 && bounce < 3){
+    if(trans > 0.002 && bounce + 1 < maxBounce){
       float ior = max(m2.z, 1.001);
       vec3 tdir = refract(rd, n, 1.0/ior);
       if(dot(tdir, tdir) < 0.0001) tdir = rd;
@@ -640,7 +661,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     }
     accum += throughput * direct;
     float kr = clamp(m2.x + pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0)*0.25*(0.4 + m1.w), 0.0, 1.0);
-    if(bounce < 3 && kr > 0.01){
+    if(bounce + 1 < maxBounce && kr > 0.01){
       vec3 rdNew = glossyReflect(rd, n, uObjRough[obj], float(bounce));
       ro = p + n*0.015;
       rd = rdNew;
@@ -684,6 +705,8 @@ void main(){
     ro = uCamPos + uCamRight*(uv.x*2.0*uOrthoSize) + uCamUp*(uv.y*2.0*uOrthoSize);
     rd = normalize(uCamFwd);
   }
+  gSkyAmbTop = skyColor(vec3(0.0, 1.0, 0.0));
+  gSkyAmbBottom = skyColor(vec3(0.0, -1.0, 0.0));
   vec3 col = clamp(tracePath(ro, rd), 0.0, 20.0);
   if(uSample == 0){
     outColor = vec4(col, 1.0);
@@ -795,7 +818,7 @@ export class BryceRenderer {
       'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
       'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uObjTex', 'uTexArray',
-      'uLightPos', 'uLightCol',
+      'uLightPos', 'uLightCol', 'uObjRough', 'uQualityTier', 'uNumTer',
       'uWaterIdx', 'uObjTerLayer', 'uTerrainMaps',
       'uTerSizeArr', 'uTerGradNArr', 'uTerGradAt', 'uTerGradCol', 'uTerSlopeCol',
     ]) {
@@ -839,6 +862,23 @@ export class BryceRenderer {
     this._preview = null;
     this._off = null;
     this._read = null;
+    // Reused per-pass packing buffers (batch 5): _setScene runs every
+    // sample; allocating ~20 typed arrays per pass was GC churn on the
+    // interaction path. Uniform uploads copy the data, so reuse is safe.
+    this._pack = {
+      types: new Int32Array(MAXOBJ), ops: new Int32Array(MAXOBJ),
+      flags: new Int32Array(MAXOBJ), terLayer: new Int32Array(MAXOBJ),
+      pos: new Float32Array(MAXOBJ * 3), scale: new Float32Array(MAXOBJ * 3),
+      invRot: new Float32Array(MAXOBJ * 9), rot: new Float32Array(MAXOBJ * 9),
+      col: new Float32Array(MAXOBJ * 3), emis: new Float32Array(MAXOBJ * 3),
+      m1: new Float32Array(MAXOBJ * 4), m2: new Float32Array(MAXOBJ * 4),
+      otex: new Float32Array(MAXOBJ * 4), rough: new Float32Array(MAXOBJ),
+      lpos: new Float32Array(MAXLIGHT * 3), lcol: new Float32Array(MAXLIGHT * 3),
+      terSizes: new Int32Array(MAX_TERRAINS), gradNs: new Int32Array(MAX_TERRAINS),
+      gradAt: new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS),
+      gradCol: new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS * 3),
+      slopeCol: new Float32Array(MAX_TERRAINS * 3),
+    };
   }
 
   _makeQuad() {
@@ -1009,7 +1049,7 @@ export class BryceRenderer {
     });
   }
 
-  _setScene(scene, target, sampleIndex, jitter) {
+  _setScene(scene, target, sampleIndex, jitter, tier = 1) {
     const gl = this.gl, u = this.uniforms, p = this.trace;
     gl.useProgram(p);
     const cam = scene.camera;
@@ -1027,6 +1067,7 @@ export class BryceRenderer {
     gl.uniform1f(u.uAspect, aspect);
     gl.uniform1f(u.uOrthoSize, b.tanFov * cam.dist);
     gl.uniform1i(u.uProjMode, cam.mode | 0);
+    gl.uniform1i(u.uQualityTier, tier ? 1 : 0);
     const dof = dofSettings(cam);
     gl.uniform1f(u.uDofFocus, dof.focus);
     gl.uniform1f(u.uDofAperture, dof.aperture);
@@ -1060,16 +1101,12 @@ export class BryceRenderer {
     // objects (invisible ones are not packed at all)
     const visible = scene.objects.filter((o) => o.visible !== false);
     const n = Math.min(visible.length, MAXOBJ);
-    const types = new Int32Array(MAXOBJ), ops = new Int32Array(MAXOBJ), flags = new Int32Array(MAXOBJ);
-    const pos = new Float32Array(MAXOBJ * 3), scale = new Float32Array(MAXOBJ * 3);
-    const invRot = new Float32Array(MAXOBJ * 9), rot = new Float32Array(MAXOBJ * 9);
-    const col = new Float32Array(MAXOBJ * 3), emis = new Float32Array(MAXOBJ * 3);
-    const m1 = new Float32Array(MAXOBJ * 4), m2 = new Float32Array(MAXOBJ * 4);
-    const otex = new Float32Array(MAXOBJ * 4);
-    const rough = new Float32Array(MAXOBJ);
+    const pk = this._pack;
+    const { types, ops, flags, pos, scale, invRot, rot, col, emis, m1, m2, otex, rough } = pk;
+    types.fill(0); ops.fill(0); flags.fill(0); rough.fill(0);
     const texIndex = new Map((scene.textures || []).slice(0, MAX_TEXTURES).map((t, i) => [t.id, i]));
-    const lpos = new Float32Array(MAXLIGHT * 3), lcol = new Float32Array(MAXLIGHT * 3);
-    const terLayer = new Int32Array(MAXOBJ).fill(-1);
+    const { lpos, lcol, terLayer } = pk;
+    terLayer.fill(-1);
     let waterIdx = -1, nl = 0, terCount = 0;
     for (let i = 0; i < n; i++) {
       const o = visible[i];
@@ -1120,11 +1157,9 @@ export class BryceRenderer {
     gl.uniform3fv(u.uLightCol, lcol);
     gl.uniform1iv(u.uObjTerLayer, terLayer);
     gl.uniform1i(u.uWaterIdx, waterIdx);
-    const terSizes = new Int32Array(MAX_TERRAINS).fill(1);
-    const gradNs = new Int32Array(MAX_TERRAINS);
-    const gradAt = new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS);
-    const gradCol = new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS * 3);
-    const slopeCol = new Float32Array(MAX_TERRAINS * 3);
+    gl.uniform1i(u.uNumTer, terCount);
+    const { terSizes, gradNs, gradAt, gradCol, slopeCol } = pk;
+    terSizes.fill(1); gradNs.fill(0);
     this._visibleTerrains(scene).forEach((o, layer) => {
       const map = this._terrainMapOf(scene, o);
       terSizes[layer] = map ? Math.min(map.size, TER_LAYER_SIZE) : 1;
@@ -1158,14 +1193,14 @@ export class BryceRenderer {
     gl.bindVertexArray(this.quad);
   }
 
-  _drawSample(scene, target, sampleIndex, jitter) {
+  _drawSample(scene, target, sampleIndex, jitter, tier = 1) {
     const gl = this.gl;
     this._exposure = scene.exposure ?? 1.3;
     const prevIdx = sampleIndex === 0 ? 0 : (target.cur % 2);
     const outIdx = sampleIndex === 0 ? 0 : ((target.cur + 1) % 2);
     const prev = target[outIdx === 0 ? 'b' : 'a'];
     const out = target[outIdx === 0 ? 'a' : 'b'];
-    this._setScene(scene, target, sampleIndex, jitter);
+    this._setScene(scene, target, sampleIndex, jitter, tier);
     // uPrev must never point at the texture we are about to draw into:
     // WebGL rejects the draw as a feedback loop even when the branch is skipped.
     gl.activeTexture(gl.TEXTURE1);
@@ -1192,14 +1227,14 @@ export class BryceRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  previewSample(scene, sampleIndex, jitter = [0, 0]) {
+  previewSample(scene, sampleIndex, jitter = [0, 0], tier = 1) {
     const gl = this.gl;
     const w = this.canvas.width, h = this.canvas.height;
     this.ensurePreview(w, h);
     this._syncTerrainLayers(scene);
     this._syncTextures(scene);
     const t = this._preview;
-    const out = this._drawSample(scene, t, sampleIndex, jitter);
+    const out = this._drawSample(scene, t, sampleIndex, jitter, tier);
     this._present(out.tex, w, h);
     gl.bindVertexArray(null);
   }

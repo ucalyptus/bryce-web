@@ -15,7 +15,7 @@ Live: https://bryce.ucalyptus.me
 - **Sky & Fog**: 12 preset skies (varied sun azimuths), sun/moon azimuth + elevation + size + brightness + colors, Aim Sun into View, cloud cover + drift, separate haze (sky) and fog (distance), stars, sky colors, sky export/import as JSON.
 - **Materials**: 20 presets (16 in the library grid + Terrain/Water/Light/Picture), live diffuse / ambient / specular / metallic / reflection / **reflection blur (glossy roughness, 0 = mirror; progressive, higher Quality = smoother)** / transparency / IOR / bump / emissive controls, copy/paste material. **Image textures**: upload (downscaled to 512px, embedded in the scene file), planar / box (triplanar) / spherical / cylindrical mapping, repeat + mix controls, alpha cutout compositing. Terrain colour is an **elevation gradient editor** (up to 8 stops, presets). Glass refracts the scene behind it and casts a translucent shadow.
 - **Camera**: perspective, panoramic (equirectangular), fisheye, orthographic — picking and wireframe overlay match the projection in every mode. FOV, roll, orbit / pan / zoom, pinch zoom + two-finger pan on touch, **saved camera views** (up to 8, in Control), **depth of field** (focus distance + aperture, perspective only; progressive, so use higher sample counts for smooth blur). Dragging orbits; click an object to select it, drag the selected object to move it, Alt-drag moves any object vertically. Preview progressively refines to the Quality setting after every move.
-- **Display**: raytraced bitmap preview (Fast/Normal/Sharp resolution switch), wireframe, wireframe over bitmap (Esc cycles, also in Render menu + Control palette; Render always returns to Bitmap), ground grid, object wireframes, selection box, navigator, exposure control.
+- **Display**: raytraced bitmap preview (**Auto adaptive resolution by default**: measures each pass, calibrates on first load, shrinks internal resolution below Normal when passes are slow, drops further + caps samples while dragging/scrubbing and refines back to Quality on release; Fast/Normal/Sharp manual overrides), **perf meter** in the status bar (ms/pass, internal resolution, spp/s; toggle in Control), wireframe, wireframe over bitmap (Esc cycles, also in Render menu + Control palette; Render always returns to Bitmap), ground grid, object wireframes, selection box, navigator, exposure control.
 - **Render**: progressive raytracing with soft shadows (sun, moon, and point lights), **two reflection bounces**, real refraction through transparent objects, height fog; Render honours the Quality setting; Render to Disk at any size as PNG/JPEG/WebP.
 - **Animation**: timeline keyframes capture camera, **full sky** (colours, preset name, sun/moon, clouds, haze, fog, stars), selected object transform and **material** (colour, diffusion, transparency, reflection, roughness) — terrain, water and lights included; per-key list in Control (click a frame to jump, × deletes that key); linear or smooth easing, playback (Space), WebM recording, **frame-accurate PNG sequence export** (zipped).
 - **Files**: save / load `.br3.json` (embedded textures included), **autosave** in the browser (restored on reload; warns once if storage quota is exceeded), **share links** (scene gzipped into the URL hash; warns when embedded textures make the URL very long), drag-and-drop scenes or images (picture object / texture / heightmap choice), unsaved-changes warning before replacing a scene, document size, save image.
@@ -33,13 +33,13 @@ python3 -m http.server 8899
 # open http://127.0.0.1:8899/
 ```
 
-Needs a browser with WebGL 2. On software rasterizers the preview drops to low resolution automatically (Display → Preview can override).
+Needs a browser with WebGL 2. On software rasterizers the preview drops to low resolution automatically. If interaction still feels slow, Control → Preview shows the measured ms/pass; Fast (½ res) is the manual override.
 
 ## Test
 
 ```bash
 npm test
-# or: node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs tests/batch3.test.mjs tests/batch4.test.mjs
+# or: node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs tests/batch3.test.mjs tests/batch4.test.mjs tests/batch5.test.mjs
 ```
 
 ## Controls
@@ -50,4 +50,4 @@ npm test
 
 ## Deployment / caching
 
-The menu bar shows the build label (currently **Batch 4**); if it does not, the browser is serving a cached older build. `index.html` references versioned assets (`style.css?v=4`, `js/app.js?v=4`, and `?v=4` module imports — bump the version each deploy), and `_headers` (Cloudflare Pages) sets `no-cache` for HTML and `max-age=0, must-revalidate` for JS/CSS so deploys reach phones without a hard refresh.
+The menu bar shows the build label (currently **Batch 5**); if it does not, the browser is serving a cached older build. `index.html` references versioned assets (`style.css?v=5`, `js/app.js?v=5`, and `?v=5` module imports — bump the version each deploy), and `_headers` (Cloudflare Pages) sets `no-cache` for HTML and `max-age=0, must-revalidate` for JS/CSS so deploys reach phones without a hard refresh.

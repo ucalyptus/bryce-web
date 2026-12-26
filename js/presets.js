@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes, mulberry32 } from './terrain.js';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js';
 
 export function hex(h) {
   const s = h.replace('#', '');
@@ -80,25 +80,25 @@ export const SKY_PRESETS = [
   },
   {
     name: 'Sunrise', zenith: hex('#26355e'), horizon: hex('#ffa561'), ground: hex('#4a3c38'),
-    hazeColor: hex('#ffb37a'), hazeDensity: 0.3, sunColor: hex('#ffcf8a'), sunAz: 135, sunEl: 6,
+    hazeColor: hex('#ffb37a'), hazeDensity: 0.3, sunColor: hex('#ffcf8a'), sunAz: 118, sunEl: 6,
     sunSize: 2.0, sunIntensity: 3.2, cloudCover: 0.42, cloudColor: hex('#ffd9c2'),
     stars: 0.06, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
   {
     name: 'Sunset', zenith: hex('#241a45'), horizon: hex('#ff7a3c'), ground: hex('#3a2a2a'),
-    hazeColor: hex('#ff8b55'), hazeDensity: 0.28, sunColor: hex('#ff9a55'), sunAz: 135, sunEl: 3,
+    hazeColor: hex('#ff8b55'), hazeDensity: 0.28, sunColor: hex('#ff9a55'), sunAz: 152, sunEl: 3,
     sunSize: 2.2, sunIntensity: 3.4, cloudCover: 0.5, cloudColor: hex('#ffb08a'),
     stars: 0.15, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
   {
     name: 'Psychedelic Sunset', zenith: hex('#5a1a7e'), horizon: hex('#ff4e93'), ground: hex('#28143a'),
-    hazeColor: hex('#ff5e9e'), hazeDensity: 0.3, sunColor: hex('#ffc4e6'), sunAz: 135, sunEl: 2,
+    hazeColor: hex('#ff5e9e'), hazeDensity: 0.3, sunColor: hex('#ffc4e6'), sunAz: 158, sunEl: 2,
     sunSize: 2.6, sunIntensity: 3.2, cloudCover: 0.48, cloudColor: hex('#ff8cc6'),
     stars: 0.2, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
   {
     name: 'Golden Hour', zenith: hex('#3b5c94'), horizon: hex('#ffd08a'), ground: hex('#5a4a33'),
-    hazeColor: hex('#ffd9a6'), hazeDensity: 0.24, sunColor: hex('#ffd88c'), sunAz: 135, sunEl: 13,
+    hazeColor: hex('#ffd9a6'), hazeDensity: 0.24, sunColor: hex('#ffd88c'), sunAz: 142, sunEl: 13,
     sunSize: 1.8, sunIntensity: 3.0, cloudCover: 0.3, cloudColor: hex('#ffe8cc'),
     stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
@@ -116,35 +116,40 @@ export const SKY_PRESETS = [
   },
   {
     name: 'Night', zenith: hex('#070b18'), horizon: hex('#121a30'), ground: hex('#05070c'),
-    hazeColor: hex('#101828'), hazeDensity: 0.12, sunColor: hex('#9aa6c8'), sunAz: 135, sunEl: -18,
+    hazeColor: hex('#101828'), hazeDensity: 0.12, sunColor: hex('#9aa6c8'), sunAz: 150, sunEl: -18,
     sunSize: 0.8, sunIntensity: 0.3, cloudCover: 0.22, cloudColor: hex('#1c2436'),
     stars: 1.0, moonOn: true, moonAz: 135, moonEl: 34, moonSize: 1.3, moonColor: hex('#c9d5ff'), moonIntensity: 1.4,
   },
   {
     name: 'Moonlit', zenith: hex('#0e1730'), horizon: hex('#2a3a5e'), ground: hex('#0a0f1c'),
-    hazeColor: hex('#22304e'), hazeDensity: 0.18, sunColor: hex('#aab6dc'), sunAz: 135, sunEl: -14,
+    hazeColor: hex('#22304e'), hazeDensity: 0.18, sunColor: hex('#aab6dc'), sunAz: 148, sunEl: -14,
     sunSize: 0.8, sunIntensity: 0.35, cloudCover: 0.28, cloudColor: hex('#3a4a6e'),
     stars: 1.0, moonOn: true, moonAz: 135, moonEl: 30, moonSize: 1.6, moonColor: hex('#d6e0ff'), moonIntensity: 2.0,
   },
   {
     name: 'Alien', zenith: hex('#163f3b'), horizon: hex('#9fdc9e'), ground: hex('#1d3324'),
-    hazeColor: hex('#8fd0a4'), hazeDensity: 0.24, sunColor: hex('#fff0a2'), sunAz: 135, sunEl: 26,
+    hazeColor: hex('#8fd0a4'), hazeDensity: 0.24, sunColor: hex('#fff0a2'), sunAz: 124, sunEl: 26,
     sunSize: 2.4, sunIntensity: 2.6, cloudCover: 0.48, cloudColor: hex('#d2f5c9'),
     stars: 0.35, moonOn: true, moonAz: 250, moonEl: 40, moonSize: 1.0, moonColor: hex('#b6ffd9'), moonIntensity: 0.8,
   },
   {
     name: 'Mars', zenith: hex('#75482f'), horizon: hex('#dda173'), ground: hex('#4f2e1d'),
-    hazeColor: hex('#d99e70'), hazeDensity: 0.45, sunColor: hex('#f4cf9e'), sunAz: 135, sunEl: 20,
+    hazeColor: hex('#d99e70'), hazeDensity: 0.45, sunColor: hex('#f4cf9e'), sunAz: 146, sunEl: 20,
     sunSize: 1.5, sunIntensity: 2.5, cloudCover: 0.16, cloudColor: hex('#e7bd92'),
     stars: 0.05, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
   {
     name: 'Misty Morning', zenith: hex('#8fa4bd'), horizon: hex('#e9e9e2'), ground: hex('#6a715f'),
-    hazeColor: hex('#e6e7e1'), hazeDensity: 0.58, sunColor: hex('#fff0d2'), sunAz: 135, sunEl: 9,
+    hazeColor: hex('#e6e7e1'), hazeDensity: 0.58, sunColor: hex('#fff0d2'), sunAz: 126, sunEl: 9,
     sunSize: 2.0, sunIntensity: 2.0, cloudCover: 0.34, cloudColor: hex('#f6f4ee'),
     stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
   },
 ];
+
+for (const p of SKY_PRESETS) {
+  if (p.fogDensity === undefined) p.fogDensity = p.hazeDensity;
+  if (p.cloudSpeed === undefined) p.cloudSpeed = 0;
+}
 
 export function skyFromPreset(name) {
   const p = SKY_PRESETS.find((s) => s.name === name) || SKY_PRESETS[0];
@@ -172,7 +177,7 @@ export function makeObject(scene, kind, opts = {}) {
   const mat = materialFromPreset(info.mat);
   const o = {
     id: newId(kind), kind, type, name: kind[0].toUpperCase() + kind.slice(1) + ' ' + scene.objects.length,
-    pos: [0, 0, 0], rot: [0, 0, 0], scale, op: 0, mat,
+    pos: [0, 0, 0], rot: [0, 0, 0], scale, op: 0, mat, visible: true, castShadow: true,
   };
   if (opts.pos) o.pos = [...opts.pos];
   if (opts.name) o.name = opts.name;
@@ -188,7 +193,8 @@ export function makeDefaultScene() {
     camera: { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
     sky: skyFromPreset('Blue Skies'),
     terrainColors: { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') },
-    terrainMap: { size, data, bytes: toBytes(data) },
+    terrainMap: { size, data, bytes: toBytes16(data) },
+    exposure: 1.3,
     objects: [],
     anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
   };
@@ -223,4 +229,130 @@ export function makeDefaultScene() {
   light.mat.color = hex('#ffe3b0');
   scene.objects.push(light);
   return scene;
+}
+
+/* =====================================================================
+   demo / sample scenes — instant classic-Bryce compositions
+   ===================================================================== */
+function baseScene({ sky = 'Blue Skies', preset = 'island', seed = 11, size = 128,
+  terrainScale = [1.3, 0.42, 1.3], terrainY = 0, waterY = null,
+  camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
+  terrainColors = { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') } } = {}) {
+  const data = generateTerrain({ size, preset, seed, octaves: 5 });
+  const scene = {
+    version: 1,
+    doc: { width: 640, height: 480 },
+    camera: structuredClone(camera),
+    sky: skyFromPreset(sky),
+    terrainColors: structuredClone(terrainColors),
+    terrainMap: { size, data, bytes: toBytes16(data) },
+    exposure: 1.3,
+    objects: [],
+    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
+  };
+  const ter = makeObject(scene, 'terrain', { name: 'Terrain', pos: [0, terrainY, 0] });
+  ter.scale = [...terrainScale];
+  scene.objects.push(ter);
+  if (waterY !== null) {
+    scene.objects.push(makeObject(scene, 'water', { name: 'Water', pos: [0, waterY, 0] }));
+  }
+  return scene;
+}
+
+function addObj(scene, kind, name, pos, scale, rot = [0, 0, 0], matName = null, matOver = null) {
+  const o = makeObject(scene, kind, { name, pos });
+  if (scale) o.scale = [...scale];
+  o.rot = [...rot];
+  if (matName) o.mat = materialFromPreset(matName);
+  if (matOver) Object.assign(o.mat, matOver);
+  scene.objects.push(o);
+  return o;
+}
+function groundY(scene, x, z, lift = 0) { return terrainHeightAt(scene, x, z) + lift; }
+
+export const DEMO_SCENES = [
+  { id: 'island', name: 'Island (Default)', hint: 'The starter island' },
+  { id: 'chrome-torus', name: 'Chrome Torus Ocean', hint: 'The classic Bryce cover shot' },
+  { id: 'sunset-island', name: 'Fractal Island Sunset', hint: 'Golden peaks, calm water' },
+  { id: 'alien-canyon', name: 'Alien Canyon', hint: 'Green sky, chrome orb' },
+  { id: 'mars-dunes', name: 'Mars Dunes', hint: 'Glass sphere in the desert' },
+  { id: 'psychedelic', name: 'Psychedelic Plateau', hint: 'Pink sky, gold torus' },
+];
+
+export function makeDemoScene(id) {
+  idSeq = 1;
+  switch (id) {
+    case 'chrome-torus': {
+      const s = baseScene({ sky: 'Blue Skies', preset: 'island', seed: 4,
+        terrainScale: [1.7, 0.22, 1.7], terrainY: -0.24, waterY: 0,
+        camera: { lon: -16, lat: 9, dist: 4.1, target: [0, 0.18, 0], fov: 40, roll: 0, mode: 0 } });
+      addObj(s, 'torus', 'Chrome Torus', [0.05, 0.16, -0.25], [0.62, 0.62, 0.62], [64, 0, 16], 'Chrome');
+      addObj(s, 'disc', 'Chrome Disc', [-0.85, 0.03, 0.25], [0.34, 0.05, 0.34], [8, 0, -6], 'Chrome');
+      addObj(s, 'sphere', 'Gold Sphere', [0.95, 0.12, 0.35], [0.13, 0.13, 0.13], [0, 0, 0], 'Gold');
+      addObj(s, 'light', 'Light', [-1.4, 1.3, 1.2]);
+      return s;
+    }
+    case 'sunset-island': {
+      const s = baseScene({ sky: 'Sunset', preset: 'island', seed: 42,
+        terrainScale: [1.35, 0.58, 1.35], waterY: 0.07,
+        camera: { lon: -42, lat: 13, dist: 3.8, target: [0, 0.2, 0], fov: 42, roll: 0, mode: 0 } });
+      addObj(s, 'tree', 'Tree', [-0.4, groundY(s, -0.4, 0.1, 0.36), 0.1], [0.4, 0.4, 0.4], [0, 30, 0]);
+      addObj(s, 'tree', 'Tree 2', [0.45, groundY(s, 0.45, -0.3, 0.3), -0.3], [0.33, 0.33, 0.33], [0, 120, 0]);
+      addObj(s, 'rock', 'Rock', [0.1, groundY(s, 0.1, 0.45, 0.1), 0.45], [0.16, 0.14, 0.16], [0, 70, 0]);
+      addObj(s, 'sphere', 'Gold Orb', [0.02, groundY(s, 0.02, -0.05, 0.55), -0.05], [0.12, 0.12, 0.12], [0, 0, 0], 'Gold');
+      addObj(s, 'light', 'Light', [1.2, 0.9, 1.0]);
+      return s;
+    }
+    case 'alien-canyon': {
+      const s = baseScene({ sky: 'Alien', preset: 'canyon', seed: 7,
+        terrainScale: [1.55, 0.72, 1.55],
+        camera: { lon: -28, lat: 10, dist: 4.0, target: [0, 0.3, 0], fov: 44, roll: 0, mode: 0 },
+        terrainColors: { low: hex('#3f5a3a'), mid: hex('#6b5a3e'), high: hex('#cfe8c0') } });
+      addObj(s, 'sphere', 'Chrome Orb', [0, groundY(s, 0, -0.1, 0.62), -0.1], [0.3, 0.3, 0.3], [0, 0, 0], 'Chrome');
+      addObj(s, 'torus', 'Gold Ring', [0.75, groundY(s, 0.75, 0.35, 0.3), 0.35], [0.3, 0.3, 0.3], [70, 20, 0], 'Gold');
+      addObj(s, 'rock', 'Rock', [-0.7, groundY(s, -0.7, 0.4, 0.16), 0.4], [0.22, 0.2, 0.22], [0, 40, 0]);
+      addObj(s, 'light', 'Light', [-1.3, 1.4, 0.8]);
+      return s;
+    }
+    case 'mars-dunes': {
+      const s = baseScene({ sky: 'Mars', preset: 'dunes', seed: 5,
+        terrainScale: [1.6, 0.4, 1.6],
+        camera: { lon: -30, lat: 12, dist: 3.9, target: [0, 0.18, 0], fov: 42, roll: 0, mode: 0 },
+        terrainColors: { low: hex('#a05a34'), mid: hex('#7c4023'), high: hex('#e0a878') } });
+      addObj(s, 'sphere', 'Glass Sphere', [0.15, groundY(s, 0.15, -0.15, 0.34), -0.15], [0.34, 0.34, 0.34], [0, 0, 0], 'Glass');
+      addObj(s, 'pyramid', 'Pyramid', [-0.75, groundY(s, -0.75, 0.25, 0.26), 0.25], [0.34, 0.3, 0.34], [0, 24, 0], 'Sand');
+      addObj(s, 'rock', 'Rock', [0.8, groundY(s, 0.8, 0.4, 0.13), 0.4], [0.18, 0.16, 0.18], [0, 90, 0]);
+      addObj(s, 'light', 'Light', [1.3, 1.2, 1.1]);
+      return s;
+    }
+    case 'psychedelic': {
+      const s = baseScene({ sky: 'Psychedelic Sunset', preset: 'plateau', seed: 19,
+        terrainScale: [1.45, 0.5, 1.45], waterY: 0.05,
+        camera: { lon: -24, lat: 11, dist: 4.0, target: [0, 0.24, 0], fov: 42, roll: 0, mode: 0 },
+        terrainColors: { low: hex('#4a2a5e'), mid: hex('#7a3a6e'), high: hex('#ffb0d8') } });
+      addObj(s, 'torus', 'Gold Torus', [0, groundY(s, 0, -0.2, 0.55), -0.2], [0.42, 0.42, 0.42], [72, 0, 10], 'Gold');
+      addObj(s, 'sphere', 'Chrome Sphere', [-0.8, groundY(s, -0.8, 0.35, 0.18), 0.35], [0.18, 0.18, 0.18], [0, 0, 0], 'Chrome');
+      addObj(s, 'sphere', 'Glass Sphere', [0.85, groundY(s, 0.85, 0.3, 0.22), 0.3], [0.22, 0.22, 0.22], [0, 0, 0], 'Glass');
+      addObj(s, 'light', 'Light', [-1.2, 1.1, 1.0]);
+      return s;
+    }
+    default:
+      return makeDefaultScene();
+  }
+}
+
+// "Surprise me": a demo composition re-seeded with a random sky/terrain.
+export function makeSurpriseScene(seed = Math.floor(Math.random() * 1e9)) {
+  const rand = mulberry32(seed);
+  const ids = DEMO_SCENES.map((d) => d.id).filter((i) => i !== 'island');
+  const s = makeDemoScene(ids[Math.floor(rand() * ids.length)]);
+  const size = s.terrainMap.size;
+  const presets = ['mountains', 'island', 'canyon', 'dunes', 'hills', 'plateau'];
+  const data = generateTerrain({ size, preset: presets[Math.floor(rand() * presets.length)],
+    seed: 1 + Math.floor(rand() * 999), octaves: 5 });
+  s.terrainMap = { size, data, bytes: toBytes16(data) };
+  s.sky = skyFromPreset(SKY_PRESETS[Math.floor(rand() * SKY_PRESETS.length)].name);
+  s.camera.lon = -55 + rand() * 70;
+  s.camera.lat = 7 + rand() * 16;
+  return s;
 }

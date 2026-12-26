@@ -6,7 +6,9 @@ export const OBJ = {
   rock: 6, tree: 7, plane: 8, disc: 9, light: 10, terrain: 11, water: 12,
 };
 
-const MAXOBJ = 32, MAXLIGHT = 4;
+export const MAX_OBJECTS = 32;
+export const MAX_LIGHTS = 4;
+const MAXOBJ = MAX_OBJECTS, MAXLIGHT = MAX_LIGHTS;
 
 const VERT = `#version 300 es
 in vec2 aPos;
@@ -31,7 +33,7 @@ uniform int uProjMode;
 uniform vec3 uSkyZenith, uSkyHorizon, uSkyGround;
 uniform vec3 uSunDir, uSunColor, uHazeColor, uCloudColor;
 uniform vec3 uMoonDir, uMoonColor;
-uniform float uSunSize, uMoonSize, uHazeDensity, uCloudCover, uStars;
+uniform float uSunSize, uMoonSize, uHazeDensity, uFogDensity, uCloudCover, uCloudSpeed, uStars, uTime;
 
 const int MAXOBJ = ${MAXOBJ};
 const int MAXLIGHT = ${MAXLIGHT};
@@ -46,11 +48,12 @@ uniform vec3 uObjCol[MAXOBJ];
 uniform vec4 uObjMat1[MAXOBJ]; // diffuse, ambient, specular, metallic
 uniform vec4 uObjMat2[MAXOBJ]; // reflection, transparency, ior, bump
 uniform vec3 uObjEmis[MAXOBJ];
+uniform int uObjFlags[MAXOBJ]; // bit0: casts shadow
 
 uniform vec3 uLightPos[MAXLIGHT];
 uniform vec3 uLightCol[MAXLIGHT];
 
-uniform int uTerIdx, uWaterIdx;
+uniform int uTerIdx, uWaterIdx, uTerSize;
 uniform sampler2D uTerrainMap;
 uniform vec3 uTerLow, uTerMid, uTerHigh;
 
@@ -139,12 +142,13 @@ float objDist(int i, vec3 p){
   return 1e9;
 }
 
-float mapSDF(vec3 p, out int hitObj){
+float mapSDF(vec3 p, out int hitObj, bool forShadow){
   float d = 1e9;
   hitObj = -1;
   for(int i = 0; i < uNumObj; i++){
     int t = uObjType[i];
     if(t >= 10) continue;
+    if(forShadow && (uObjFlags[i] & 1) == 0) continue;
     vec3 q = uObjInvRot[i] * (p - uObjPos[i]);
     q /= uObjScale[i];
     float di = objDist(i, q) * min(min(uObjScale[i].x, uObjScale[i].y), uObjScale[i].z);
@@ -165,17 +169,27 @@ vec3 calcNormalSDF(vec3 p){
   const float e = 0.0015;
   vec2 k = vec2(1.0, -1.0);
   return normalize(
-    k.xyy * mapSDF(p + k.xyy*e, dummy) +
-    k.yyx * mapSDF(p + k.yyx*e, dummy) +
-    k.yxy * mapSDF(p + k.yxy*e, dummy) +
-    k.xxx * mapSDF(p + k.xxx*e, dummy));
+    k.xyy * mapSDF(p + k.xyy*e, dummy, false) +
+    k.yyx * mapSDF(p + k.yyx*e, dummy, false) +
+    k.yxy * mapSDF(p + k.yxy*e, dummy, false) +
+    k.xxx * mapSDF(p + k.xxx*e, dummy, false));
 }
 
 // ---------- terrain ----------
+float terTexel(ivec2 ij){
+  ij = clamp(ij, ivec2(0), ivec2(uTerSize - 1));
+  vec2 rg = texelFetch(uTerrainMap, ij, 0).rg;
+  return (floor(rg.r*255.0 + 0.5)*256.0 + floor(rg.g*255.0 + 0.5)) / 65535.0;
+}
 float terHeightLocal(vec2 xz){
   vec2 uv = xz*0.5 + 0.5;
   if(uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
-  return texture(uTerrainMap, uv).r;
+  vec2 px = uv * float(uTerSize - 1);
+  ivec2 i0 = ivec2(floor(px));
+  vec2 f = px - vec2(i0);
+  float a = terTexel(i0), b = terTexel(i0 + ivec2(1, 0));
+  float c = terTexel(i0 + ivec2(0, 1)), d = terTexel(i0 + ivec2(1, 1));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 bool traceTerrain(vec3 ro, vec3 rd, float tmax, out float tHit){
@@ -243,7 +257,7 @@ vec3 skyColor(vec3 rd){
     col += vec3(s) * uStars * 2.6 * clamp(y*4.0 + 0.4, 0.0, 1.0);
   }
   if(uCloudCover > 0.001 && y > 0.0){
-    vec2 cuv = rd.xz/(y + 0.16)*1.7 + vec2(4.2, 1.3);
+    vec2 cuv = rd.xz/(y + 0.16)*1.7 + vec2(4.2, 1.3) + vec2(uTime*uCloudSpeed*0.03, uTime*uCloudSpeed*0.011);
     float c = fbm2(cuv);
     float th = 0.80 - uCloudCover*0.46;
     float cov = smoothstep(th, th + 0.22, c);
@@ -262,7 +276,7 @@ void sceneHit(vec3 ro, vec3 rd, out float tOut, out int objOut, out int kindOut)
   for(int i = 0; i < 96; i++){
     vec3 p = ro + rd*t;
     int id;
-    float d = mapSDF(p, id);
+    float d = mapSDF(p, id, false);
     if(d < 0.0009*t + 0.0005){
       if(id >= 0){ oid = id; tOut = t; }
       break;
@@ -287,7 +301,7 @@ float shadowRay(vec3 p, vec3 l, float maxd){
   for(int i = 0; i < 20; i++){
     vec3 q = p + l*t;
     int id;
-    float d = mapSDF(q, id);
+    float d = mapSDF(q, id, true);
     if(uTerIdx >= 0){
       mat3 invR = uObjInvRot[uTerIdx];
       vec3 sc = uObjScale[uTerIdx];
@@ -301,7 +315,15 @@ float shadowRay(vec3 p, vec3 l, float maxd){
         }
       }
     }
-    if(d < 0.0008) return 0.0;
+    if(d < 0.0008){
+      if(id >= 0 && uObjMat2[id].y > 0.03){
+        res *= 1.0 - uObjMat2[id].y*0.82;
+        t += 0.06;
+        if(t > maxd) break;
+        continue;
+      }
+      return 0.0;
+    }
     res = min(res, 9.0*d/t);
     t += clamp(d, 0.025, 0.4);
     if(t > maxd) break;
@@ -310,7 +332,7 @@ float shadowRay(vec3 p, vec3 l, float maxd){
 }
 
 vec3 fogMix(vec3 col, vec3 rd, float t){
-  float f = 1.0 - exp(-t * (0.012 + uHazeDensity*0.16));
+  float f = 1.0 - exp(-t * (0.012 + uFogDensity*0.16));
   f = clamp(f, 0.0, 0.9);
   vec3 horizontal = normalize(vec3(rd.x, 0.03, rd.z));
   return mix(col, skyColor(horizontal), f);
@@ -348,9 +370,10 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
     float att = 1.0/(1.0 + dl*dl*0.9);
     float nl = max(dot(n, L), 0.0);
     if(nl > 0.0){
-      col += albedo * uLightCol[i] * nl * att * diff;
+      float shl = shadowRay(p + n*0.012, L, dl);
+      col += albedo * uLightCol[i] * nl * att * diff * shl;
       vec3 hv = normalize(L - rd);
-      col += uLightCol[i] * pow(max(dot(n, hv), 0.0), 70.0) * spec * att;
+      col += uLightCol[i] * pow(max(dot(n, hv), 0.0), 70.0) * spec * att * shl;
     }
   }
   vec3 skyAmb = skyColor(vec3(0.0, 1.0, 0.0));
@@ -360,13 +383,14 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
   return col;
 }
 
-// One function does primary ray + one reflection bounce. Keeps the shader small.
+// Primary ray + up to two reflection bounces, or refraction through
+// transparent objects (enter, march to exit face, refract out, keep tracing).
 vec3 tracePath(vec3 ro, vec3 rd0){
   vec3 accum = vec3(0.0);
   vec3 throughput = vec3(1.0);
   float primaryT = -1.0;
   vec3 rd = rd0;
-  for(int bounce = 0; bounce < 2; bounce++){
+  for(int bounce = 0; bounce < 4; bounce++){
     float t; int obj, kind;
     sceneHit(ro, rd, t, obj, kind);
     if(kind == 0){
@@ -386,7 +410,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55;
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
       accum += throughput * wc * (1.0 - krw);
-      if(bounce == 0){
+      if(bounce < 3){
         rd = reflect(rd, n);
         ro = p + vec3(0.0, 0.02, 0.0);
         throughput *= krw;
@@ -418,16 +442,39 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     }
     vec3 direct = lightSurface(p, n, rd, albedo, m1, m2, emis);
     float trans = m2.y;
-    if(trans > 0.002){
+    if(trans > 0.002 && bounce < 3){
       float ior = max(m2.z, 1.001);
       vec3 tdir = refract(rd, n, 1.0/ior);
-      if(dot(tdir, tdir) < 0.0001) tdir = reflect(rd, n);
+      if(dot(tdir, tdir) < 0.0001) tdir = rd;
+      // march inside the object until the SDF says we have exited
+      vec3 ip = p + tdir*0.01;
+      float travelled = 0.01;
+      bool exited = false;
+      for(int k = 0; k < 48; k++){
+        int dummyId;
+        float dd = mapSDF(ip, dummyId, false);
+        if(dd > 0.0015){ exited = true; break; }
+        float step = clamp(-dd, 0.008, 0.09);
+        ip += tdir*step;
+        travelled += step;
+        if(travelled > 3.0) break;
+      }
+      if(exited){
+        vec3 en = calcNormalSDF(ip);
+        vec3 odir = refract(tdir, -en, ior);
+        if(dot(odir, odir) < 0.0001) odir = tdir;
+        accum += throughput * direct * (1.0 - trans);
+        throughput *= trans * mix(vec3(1.0), albedo*1.6, 0.55);
+        ro = ip + odir*0.012;
+        rd = odir;
+        continue;
+      }
       vec3 tc = skyColor(tdir) * albedo * 1.2 + albedo*0.12;
       direct = mix(direct, tc, trans);
     }
     accum += throughput * direct;
     float kr = clamp(m2.x + pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0)*0.25*(0.4 + m1.w), 0.0, 1.0);
-    if(bounce == 0 && kr > 0.01){
+    if(bounce < 3 && kr > 0.01){
       vec3 rdNew = reflect(rd, n);
       ro = p + n*0.015;
       rd = rdNew;
@@ -569,10 +616,10 @@ export class BryceRenderer {
       'uRes', 'uJitter', 'uSample', 'uPrev', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanFov', 'uAspect', 'uOrthoSize', 'uProjMode',
       'uSkyZenith', 'uSkyHorizon', 'uSkyGround', 'uSunDir', 'uSunColor', 'uHazeColor', 'uCloudColor',
-      'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uCloudCover', 'uStars',
+      'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
-      'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uLightPos', 'uLightCol',
-      'uTerIdx', 'uWaterIdx', 'uTerrainMap', 'uTerLow', 'uTerMid', 'uTerHigh',
+      'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uLightPos', 'uLightCol',
+      'uTerIdx', 'uWaterIdx', 'uTerSize', 'uTerrainMap', 'uTerLow', 'uTerMid', 'uTerHigh',
     ]) {
       this.uniforms[name] = gl.getUniformLocation(this.trace, name) || gl.getUniformLocation(this.trace, name + '[0]');
     }
@@ -582,11 +629,11 @@ export class BryceRenderer {
     };
     this.terTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.terTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([128]));
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, 1, 1, 0, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array([128, 0]));
     this._terRef = null;
     this._preview = null;
     this._off = null;
@@ -647,6 +694,14 @@ export class BryceRenderer {
       const fbo = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && this.floatOk) {
+        // Float render targets are not usable here (seen on iOS Safari):
+        // fall back to 8-bit accumulation instead of rendering blank.
+        this.floatOk = false;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      }
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         console.warn('incomplete framebuffer');
       }
@@ -681,7 +736,7 @@ export class BryceRenderer {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, this.terTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, map.size, map.size, 0, gl.RED, gl.UNSIGNED_BYTE, map.bytes);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, map.size, map.size, 0, gl.RG, gl.UNSIGNED_BYTE, map.bytes);
     this._terRef = map.bytes;
     this._terSize = map.size;
   }
@@ -708,7 +763,8 @@ export class BryceRenderer {
     const sky = scene.sky;
     const zen = lin(sky.zenith), hor = lin(sky.horizon), gnd = lin(sky.ground);
     const sunDir = dirFromAngles(sky.sunAz, sky.sunEl);
-    const sunCol = lin(sky.sunColor).map((c) => c * sky.sunIntensity);
+    const sunFade = Math.min(1, Math.max(0, (sky.sunEl + 6) / 10));
+    const sunCol = lin(sky.sunColor).map((c) => c * sky.sunIntensity * sunFade);
     const moonDir = dirFromAngles(sky.moonAz, sky.moonEl);
     const moonCol = lin(sky.moonColor).map((c) => c * (sky.moonOn ? sky.moonIntensity : 0));
     const haze = lin(sky.hazeColor), cloud = lin(sky.cloudColor);
@@ -724,12 +780,16 @@ export class BryceRenderer {
     gl.uniform1f(u.uSunSize, sky.sunSize * Math.PI / 180);
     gl.uniform1f(u.uMoonSize, sky.moonOn ? sky.moonSize * Math.PI / 180 : 0.0);
     gl.uniform1f(u.uHazeDensity, sky.hazeDensity);
+    gl.uniform1f(u.uFogDensity, sky.fogDensity ?? sky.hazeDensity);
     gl.uniform1f(u.uCloudCover, sky.cloudCover);
+    gl.uniform1f(u.uCloudSpeed, sky.cloudSpeed || 0);
+    gl.uniform1f(u.uTime, (typeof performance !== 'undefined' ? performance.now() : 0) / 1000);
     gl.uniform1f(u.uStars, sky.stars);
 
-    // objects
-    const n = Math.min(scene.objects.length, MAXOBJ);
-    const types = new Int32Array(MAXOBJ), ops = new Int32Array(MAXOBJ);
+    // objects (invisible ones are not packed at all)
+    const visible = scene.objects.filter((o) => o.visible !== false);
+    const n = Math.min(visible.length, MAXOBJ);
+    const types = new Int32Array(MAXOBJ), ops = new Int32Array(MAXOBJ), flags = new Int32Array(MAXOBJ);
     const pos = new Float32Array(MAXOBJ * 3), scale = new Float32Array(MAXOBJ * 3);
     const invRot = new Float32Array(MAXOBJ * 9), rot = new Float32Array(MAXOBJ * 9);
     const col = new Float32Array(MAXOBJ * 3), emis = new Float32Array(MAXOBJ * 3);
@@ -737,9 +797,10 @@ export class BryceRenderer {
     const lpos = new Float32Array(MAXLIGHT * 3), lcol = new Float32Array(MAXLIGHT * 3);
     let terIdx = -1, waterIdx = -1, nl = 0;
     for (let i = 0; i < n; i++) {
-      const o = scene.objects[i];
+      const o = visible[i];
       types[i] = o.type;
       ops[i] = o.op || 0;
+      flags[i] = o.castShadow === false ? 0 : 1;
       const P = o.pos, S = o.scale;
       pos.set(P, i * 3);
       scale.set(S, i * 3);
@@ -765,6 +826,7 @@ export class BryceRenderer {
     gl.uniform1i(u.uNumLight, nl);
     gl.uniform1iv(u.uObjType, types);
     gl.uniform1iv(u.uObjOp, ops);
+    gl.uniform1iv(u.uObjFlags, flags);
     gl.uniform3fv(u.uObjPos, pos);
     gl.uniform3fv(u.uObjScale, scale);
     gl.uniformMatrix3fv(u.uObjInvRot, false, invRot);
@@ -777,6 +839,7 @@ export class BryceRenderer {
     gl.uniform3fv(u.uLightCol, lcol);
     gl.uniform1i(u.uTerIdx, terIdx);
     gl.uniform1i(u.uWaterIdx, waterIdx);
+    gl.uniform1i(u.uTerSize, scene.terrainMap ? scene.terrainMap.size : 1);
     gl.uniform3fv(u.uTerLow, lin(scene.terrainColors.low));
     gl.uniform3fv(u.uTerMid, lin(scene.terrainColors.mid));
     gl.uniform3fv(u.uTerHigh, lin(scene.terrainColors.high));
@@ -788,6 +851,7 @@ export class BryceRenderer {
 
   _drawSample(scene, target, sampleIndex, jitter) {
     const gl = this.gl;
+    this._exposure = scene.exposure ?? 1.3;
     const prevIdx = sampleIndex === 0 ? 0 : (target.cur % 2);
     const outIdx = sampleIndex === 0 ? 0 : ((target.cur + 1) % 2);
     const prev = target[outIdx === 0 ? 'b' : 'a'];
@@ -814,7 +878,7 @@ export class BryceRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform1i(this.dispU.uTex, 0);
-    gl.uniform1f(this.dispU.uExposure, 1.3);
+    gl.uniform1f(this.dispU.uExposure, this._exposure ?? 1.3);
     gl.bindVertexArray(this.quad);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -889,4 +953,67 @@ export function haltonJitter(i) {
   }
   // rotate a per-pixel offset by sample; simple low-discrepancy jitter
   return [h(i, 2) - 0.5, h(i, 3) - 0.5];
+}
+
+/* Picking rays + overlay projection for every camera mode. These mirror
+   the fragment shader's ray generation exactly, so panoramic / fisheye /
+   orthographic picking lines up with what is on screen. */
+export function rayFromCamera(cam, px, py, W, H) {
+  const b = cameraBasis(cam);
+  const mode = cam.mode | 0;
+  if (mode === 1) { // panoramic (equirectangular)
+    const yaw = Math.atan2(b.fwd[0], b.fwd[2]);
+    const pitch = Math.asin(Math.max(-1, Math.min(1, b.fwd[1])));
+    const lon = yaw + (px / W - 0.5) * Math.PI * 2;
+    const lat = pitch + ((H - py) / H - 0.5) * Math.PI;
+    const rd = norm([Math.cos(lat) * Math.sin(lon), Math.sin(lat), Math.cos(lat) * Math.cos(lon)]);
+    return { ro: b.eye, rd };
+  }
+  const uvx = (px - W / 2) / H;
+  const uvy = (H / 2 - py) / H;
+  if (mode === 2) { // fisheye
+    const theta = Math.hypot(uvx, uvy) * 2 * b.tanFov;
+    const phi = Math.atan2(uvy, uvx);
+    const rd = norm([0, 1, 2].map((i) =>
+      b.fwd[i] * Math.cos(theta) +
+      (b.right[i] * Math.cos(phi) + b.up[i] * Math.sin(phi)) * Math.sin(theta)));
+    return { ro: b.eye, rd };
+  }
+  if (mode === 3) { // orthographic
+    const ortho = b.tanFov * cam.dist;
+    const ro = [0, 1, 2].map((i) => b.eye[i] + b.right[i] * uvx * 2 * ortho + b.up[i] * uvy * 2 * ortho);
+    return { ro, rd: norm(b.fwd) };
+  }
+  const rd = norm([0, 1, 2].map((i) =>
+    b.fwd[i] + b.right[i] * uvx * 2 * b.tanFov + b.up[i] * uvy * 2 * b.tanFov));
+  return { ro: b.eye, rd };
+}
+
+export function projectPointMode(cam, p, W, H) {
+  const b = cameraBasis(cam);
+  const mode = cam.mode | 0;
+  const d = [p[0] - b.eye[0], p[1] - b.eye[1], p[2] - b.eye[2]];
+  const dist = Math.hypot(d[0], d[1], d[2]);
+  if (mode === 1) {
+    const yaw = Math.atan2(b.fwd[0], b.fwd[2]);
+    const pitch = Math.asin(Math.max(-1, Math.min(1, b.fwd[1])));
+    let lon = Math.atan2(d[0], d[2]) - yaw;
+    while (lon > Math.PI) lon -= Math.PI * 2;
+    while (lon < -Math.PI) lon += Math.PI * 2;
+    const lat = Math.asin(Math.max(-1, Math.min(1, d[1] / (dist || 1)))) - pitch;
+    return { x: (lon / (Math.PI * 2) + 0.5) * W, y: H - (lat / Math.PI + 0.5) * H, w: dist };
+  }
+  const z = dot(d, b.fwd), x = dot(d, b.right), y = dot(d, b.up);
+  if (mode === 2) {
+    if (dist < 1e-6) return { x: 0, y: 0, w: 0 };
+    const theta = Math.acos(Math.max(-1, Math.min(1, z / dist)));
+    const r = (theta / (2 * b.tanFov)) * H;
+    const phi = Math.atan2(y, x);
+    return { x: W / 2 + Math.cos(phi) * r, y: H / 2 - Math.sin(phi) * r, w: z };
+  }
+  if (mode === 3) {
+    const ortho = b.tanFov * cam.dist;
+    return { x: W / 2 + (x / (2 * ortho)) * H, y: H / 2 - (y / (2 * ortho)) * H, w: z };
+  }
+  return projectPoint(b, p, W, H, W / H);
 }

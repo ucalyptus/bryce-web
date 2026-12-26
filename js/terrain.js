@@ -173,7 +173,7 @@ export function addNoise(arr, seed = 1, amount = 0.08) {
   return arr;
 }
 
-export function applyBrush(arr, w, h, cx, cy, radius, delta) {
+export function applyBrush(arr, w, h, cx, cy, radius, delta, hardness = 0) {
   const r2 = radius * radius;
   const x0 = Math.max(0, Math.floor(cx - radius)), x1 = Math.min(w - 1, Math.ceil(cx + radius));
   const y0 = Math.max(0, Math.floor(cy - radius)), y1 = Math.min(h - 1, Math.ceil(cy + radius));
@@ -183,7 +183,8 @@ export function applyBrush(arr, w, h, cx, cy, radius, delta) {
       const d2 = dx * dx + dy * dy;
       if (d2 > r2) continue;
       const fall = 1 - Math.sqrt(d2) / radius;
-      arr[j * w + i] = clamp01(arr[j * w + i] + delta * fall * fall);
+      const shaped = Math.pow(fall, 2 - clamp01(hardness) * 1.6);
+      arr[j * w + i] = clamp01(arr[j * w + i] + delta * shaped);
     }
   }
   return arr;
@@ -211,5 +212,35 @@ export function toBytes(arr) {
 export function fromBytes(bytes) {
   const out = new Float32Array(bytes.length);
   for (let i = 0; i < bytes.length; i++) out[i] = bytes[i] / 255;
+  return out;
+}
+
+// 16-bit height packing: two bytes per cell (high, low) for RG8 texture upload.
+// Kills the 8-bit banding on smooth slopes while staying a plain byte array.
+export function toBytes16(arr) {
+  const out = new Uint8Array(arr.length * 2);
+  for (let i = 0; i < arr.length; i++) {
+    const v = Math.max(0, Math.min(65535, Math.round(arr[i] * 65535)));
+    out[i * 2] = v >> 8;
+    out[i * 2 + 1] = v & 255;
+  }
+  return out;
+}
+
+export function fromBytes16(bytes) {
+  const out = new Float32Array(Math.floor(bytes.length / 2));
+  for (let i = 0; i < out.length; i++) out[i] = ((bytes[i * 2] << 8) | bytes[i * 2 + 1]) / 65535;
+  return out;
+}
+
+// Bilinear resample a square heightmap to a new resolution.
+export function resizeHeightmap(arr, size, newSize) {
+  if (newSize === size) return Float32Array.from(arr);
+  const out = new Float32Array(newSize * newSize);
+  for (let j = 0; j < newSize; j++) {
+    for (let i = 0; i < newSize; i++) {
+      out[j * newSize + i] = sampleBilinear(arr, size, size, i / (newSize - 1), j / (newSize - 1));
+    }
+  }
   return out;
 }

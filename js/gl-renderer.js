@@ -4,10 +4,50 @@
 export const OBJ = {
   sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
   rock: 6, tree: 7, plane: 8, disc: 9, light: 10, terrain: 11, water: 12,
+  picture: 13,
 };
 
 export const MAX_OBJECTS = 32;
 export const MAX_LIGHTS = 4;
+export const MAX_TEXTURES = 8;
+export const TEX_SIZE = 512;
+export const TEX_MODE_ID = { planar: 0, box: 1, spherical: 2, cylindrical: 3, picture: 4 };
+export const MAX_GRADIENT_STOPS = 8;
+
+/* Orbit tuning (batch-2 QA: one drag flipped lon -140deg / lat to clamp).
+   A full-width drag should turn roughly 240deg, bounded for tiny/huge
+   viewports; latitude never goes far under the scene. */
+export function orbitDegreesPerPixel(viewportWidthPx) {
+  const w = Math.max(200, viewportWidthPx || 800);
+  return Math.max(0.12, Math.min(0.35, 240 / w));
+}
+export function clampLat(lat) { return Math.max(-55, Math.min(85, lat)); }
+
+/* JS mirror of the shader's texture UV mapping (unit local space), so the
+   mapping modes are unit-testable without a GPU. ln = local normal. */
+export function textureUV(mode, lp, ln = [0, 1, 0], scale = 1) {
+  let uv;
+  if (mode === 'picture') {
+    uv = [lp[0] * 0.5 + 0.5, lp[1] * 0.5 + 0.5];
+    if (ln[2] < 0) uv[0] = 1 - uv[0]; // back face: un-mirror
+    return uv; // picture framing ignores repeat scale
+  } else if (mode === 'spherical') {
+    const l = Math.hypot(lp[0], lp[1], lp[2]) || 1;
+    const d = [lp[0] / l, lp[1] / l, lp[2] / l];
+    uv = [Math.atan2(d[2], d[0]) / (Math.PI * 2) + 0.5,
+      Math.acos(Math.max(-1, Math.min(1, d[1]))) / Math.PI];
+  } else if (mode === 'cylindrical') {
+    uv = [Math.atan2(lp[2], lp[0]) / (Math.PI * 2) + 0.5, lp[1] * 0.5 + 0.5];
+  } else if (mode === 'box') {
+    const a = [Math.abs(ln[0]), Math.abs(ln[1]), Math.abs(ln[2])];
+    if (a[0] >= a[1] && a[0] >= a[2]) uv = [lp[2] * 0.5 + 0.5, lp[1] * 0.5 + 0.5];
+    else if (a[1] >= a[2]) uv = [lp[0] * 0.5 + 0.5, lp[2] * 0.5 + 0.5];
+    else uv = [lp[0] * 0.5 + 0.5, lp[1] * 0.5 + 0.5];
+  } else { // planar (top-down XZ)
+    uv = [lp[0] * 0.5 + 0.5, lp[2] * 0.5 + 0.5];
+  }
+  return [uv[0] * scale, uv[1] * scale];
+}
 const MAXOBJ = MAX_OBJECTS, MAXLIGHT = MAX_LIGHTS;
 
 const VERT = `#version 300 es
@@ -49,13 +89,19 @@ uniform vec4 uObjMat1[MAXOBJ]; // diffuse, ambient, specular, metallic
 uniform vec4 uObjMat2[MAXOBJ]; // reflection, transparency, ior, bump
 uniform vec3 uObjEmis[MAXOBJ];
 uniform int uObjFlags[MAXOBJ]; // bit0: casts shadow
+uniform vec4 uObjTex[MAXOBJ]; // layer (-1 none), mode, repeat scale, mix
+uniform sampler2DArray uTexArray;
 
 uniform vec3 uLightPos[MAXLIGHT];
 uniform vec3 uLightCol[MAXLIGHT];
 
 uniform int uTerIdx, uWaterIdx, uTerSize;
 uniform sampler2D uTerrainMap;
-uniform vec3 uTerLow, uTerMid, uTerHigh;
+const int MAXGRAD = ${MAX_GRADIENT_STOPS};
+uniform int uTerGradN;
+uniform float uTerGradAt[MAXGRAD];
+uniform vec3 uTerGradCol[MAXGRAD];
+uniform vec3 uTerSlopeCol;
 
 // ---------- noise ----------
 float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
@@ -139,6 +185,7 @@ float objDist(int i, vec3 p){
   }
   if(t == 8) return sdBox(p, vec3(1.0, 0.02, 1.0));
   if(t == 9) return sdCylinder(p, 1.0, 0.02);
+  if(t == 13) return sdBox(p, vec3(1.0, 1.0, 0.02)); // picture: vertical card facing +Z
   return 1e9;
 }
 
@@ -147,7 +194,7 @@ float mapSDF(vec3 p, out int hitObj, bool forShadow){
   hitObj = -1;
   for(int i = 0; i < uNumObj; i++){
     int t = uObjType[i];
-    if(t >= 10) continue;
+    if(t == 10 || t == 11 || t == 12) continue; // light/terrain/water handled separately
     if(forShadow && (uObjFlags[i] & 1) == 0) continue;
     vec3 q = uObjInvRot[i] * (p - uObjPos[i]);
     q /= uObjScale[i];
@@ -338,14 +385,57 @@ vec3 fogMix(vec3 col, vec3 rd, float t){
   return mix(col, skyColor(horizontal), f);
 }
 
+vec3 gradientColor(float h){
+  if(uTerGradN <= 0) return vec3(0.5);
+  vec3 c = uTerGradCol[0];
+  for(int i = 1; i < MAXGRAD; i++){
+    if(i >= uTerGradN) break;
+    float a0 = uTerGradAt[i - 1], a1 = uTerGradAt[i];
+    float f = smoothstep(a0, max(a1, a0 + 0.0001), h);
+    c = mix(c, uTerGradCol[i], f);
+  }
+  return c;
+}
 vec3 terrainAlbedo(vec3 lp, vec3 ln){
   float h = clamp(lp.y, 0.0, 1.0);
-  vec3 c = mix(uTerLow, uTerMid, smoothstep(0.06, 0.32, h));
-  c = mix(c, uTerHigh, smoothstep(0.52, 0.86, h));
+  vec3 c = gradientColor(h);
   float slope = 1.0 - clamp(ln.y, 0.0, 1.0);
-  c = mix(c, mix(uTerMid, vec3(0.20, 0.17, 0.15), 0.65), smoothstep(0.32, 0.72, slope));
+  c = mix(c, uTerSlopeCol, smoothstep(0.32, 0.72, slope));
   float v = 0.82 + 0.36*fbm2(lp.xz*17.0);
   return c * v;
+}
+
+/* Image texture for an object. lp = unit local position, ln = local
+   normal, lod from hit distance (textureLod: no derivative surprises
+   inside branches). Returns linear RGB + alpha. */
+vec4 sampleObjectTexture(int obj, vec3 lp, vec3 ln, float lod){
+  vec4 tx = uObjTex[obj];
+  if(tx.x < -0.5) return vec4(1.0, 1.0, 1.0, 1.0);
+  int mode = int(tx.y + 0.5);
+  float sc = tx.z;
+  vec2 uv;
+  if(mode == 4){ // picture card
+    uv = vec2(lp.x*0.5 + 0.5, lp.y*0.5 + 0.5);
+    if(ln.z < 0.0) uv.x = 1.0 - uv.x;
+    return textureLod(uTexArray, vec3(uv, tx.x), lod);
+  }
+  if(mode == 1){ // box / triplanar blend
+    vec3 w = pow(abs(ln), vec3(4.0));
+    w /= max(w.x + w.y + w.z, 0.0001);
+    vec4 cx = textureLod(uTexArray, vec3((lp.zy*0.5 + 0.5)*sc, tx.x), lod);
+    vec4 cy = textureLod(uTexArray, vec3((lp.xz*0.5 + 0.5)*sc, tx.x), lod);
+    vec4 cz = textureLod(uTexArray, vec3((lp.xy*0.5 + 0.5)*sc, tx.x), lod);
+    return cx*w.x + cy*w.y + cz*w.z;
+  }
+  if(mode == 2){ // spherical
+    vec3 d = normalize(lp + vec3(0.0001));
+    uv = vec2(atan(d.z, d.x)/6.2831853 + 0.5, acos(clamp(d.y, -1.0, 1.0))/3.14159265);
+  } else if(mode == 3){ // cylindrical
+    uv = vec2(atan(lp.z, lp.x)/6.2831853 + 0.5, lp.y*0.5 + 0.5);
+  } else { // planar top-down
+    uv = lp.xz*0.5 + 0.5;
+  }
+  return textureLod(uTexArray, vec3(uv*sc, tx.x), lod);
 }
 
 vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 emis){
@@ -405,7 +495,12 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       float h0 = fbm2(xz*1.6), hx = fbm2((xz + vec2(e, 0.0))*1.6), hz = fbm2((xz + vec2(0.0, e))*1.6);
       vec3 n = normalize(vec3(-(hx - h0)/e*0.11, 1.0, -(hz - h0)/e*0.11));
       float fres = 0.04 + 0.96*pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0);
-      vec3 wc = uObjCol[obj] * (0.18 + 0.32*max(dot(n, uSunDir), 0.0));
+      vec3 wcol = uObjCol[obj];
+      if(uObjTex[obj].x > -0.5){
+        vec4 wt = sampleObjectTexture(obj, vec3(p.x*0.22, 0.0, p.z*0.22), vec3(0.0, 1.0, 0.0), 1.0);
+        wcol = mix(wcol, wt.rgb, uObjTex[obj].w);
+      }
+      vec3 wc = wcol * (0.18 + 0.32*max(dot(n, uSunDir), 0.0));
       vec3 hv = normalize(uSunDir - rd);
       wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55;
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
@@ -421,17 +516,29 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     vec3 n, albedo;
     vec4 m1, m2;
     vec3 emis = vec3(0.0);
+    float texAlpha = 1.0;
+    float texLod = clamp(log2(max(t, 0.25)*1.6), 0.0, 6.0);
     if(kind == 2){
       vec3 lp = uObjInvRot[obj] * (p - uObjPos[obj]) / uObjScale[obj];
       vec3 ln = terNormalLocal(lp.xz);
       n = normalize(uObjRot[obj] * (ln / uObjScale[obj]));
       albedo = terrainAlbedo(lp, ln);
+      if(uObjTex[obj].x > -0.5){
+        vec4 tt = sampleObjectTexture(obj, lp, ln, texLod);
+        albedo = mix(albedo, tt.rgb, uObjTex[obj].w);
+      }
       m1 = uObjMat1[obj]; m2 = uObjMat2[obj];
     } else {
       vec3 lp = uObjInvRot[obj] * (p - uObjPos[obj]) / uObjScale[obj];
       n = calcNormalSDF(p);
       albedo = uObjCol[obj];
       if(uObjType[obj] == 7 && lp.y < -0.05) albedo = mix(albedo, vec3(0.32, 0.2, 0.1), 0.85);
+      if(uObjTex[obj].x > -0.5){
+        vec3 ln = normalize(uObjInvRot[obj] * n);
+        vec4 tt = sampleObjectTexture(obj, lp, ln, texLod);
+        albedo = mix(albedo, tt.rgb, uObjTex[obj].w);
+        texAlpha = mix(1.0, tt.a, uObjTex[obj].w);
+      }
       m1 = uObjMat1[obj]; m2 = uObjMat2[obj]; emis = uObjEmis[obj];
       float bump = m2.w;
       if(bump > 0.001){
@@ -441,7 +548,16 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       }
     }
     vec3 direct = lightSurface(p, n, rd, albedo, m1, m2, emis);
-    float trans = m2.y;
+    float trans = max(m2.y, 1.0 - texAlpha);
+    if(texAlpha < 0.999 && m2.y < 0.02 && bounce < 3){
+      // alpha cutout (picture object / leaf texture): composite over
+      // whatever is behind, no refraction bend, no tint wash.
+      if(texAlpha > 0.001) accum += throughput * direct * texAlpha;
+      throughput *= 1.0 - texAlpha;
+      if(dot(throughput, throughput) < 0.0001) break;
+      ro = p + rd*0.012;
+      continue;
+    }
     if(trans > 0.002 && bounce < 3){
       float ior = max(m2.z, 1.001);
       vec3 tdir = refract(rd, n, 1.0/ior);
@@ -618,8 +734,10 @@ export class BryceRenderer {
       'uSkyZenith', 'uSkyHorizon', 'uSkyGround', 'uSunDir', 'uSunColor', 'uHazeColor', 'uCloudColor',
       'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
-      'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uLightPos', 'uLightCol',
-      'uTerIdx', 'uWaterIdx', 'uTerSize', 'uTerrainMap', 'uTerLow', 'uTerMid', 'uTerHigh',
+      'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uObjTex', 'uTexArray',
+      'uLightPos', 'uLightCol',
+      'uTerIdx', 'uWaterIdx', 'uTerSize', 'uTerrainMap',
+      'uTerGradN', 'uTerGradAt', 'uTerGradCol', 'uTerSlopeCol',
     ]) {
       this.uniforms[name] = gl.getUniformLocation(this.trace, name) || gl.getUniformLocation(this.trace, name + '[0]');
     }
@@ -634,6 +752,25 @@ export class BryceRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, 1, 1, 0, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array([128, 0]));
+    // image texture array: MAX_TEXTURES layers of TEX_SIZE^2, sRGB+alpha
+    this.texArray = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    {
+      const fill = new Uint8Array(TEX_SIZE * TEX_SIZE * MAX_TEXTURES * 4);
+      for (let i = 0; i < fill.length; i += 4) {
+        fill[i] = 128; fill[i + 1] = 128; fill[i + 2] = 128; fill[i + 3] = 255;
+      }
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.SRGB8_ALPHA8, TEX_SIZE, TEX_SIZE,
+        MAX_TEXTURES, 0, gl.RGBA, gl.UNSIGNED_BYTE, fill);
+      gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    }
+    this._texLayers = new Array(MAX_TEXTURES).fill(null); // {key} per layer
+    this.onTexturesChanged = null; // app sets this to re-render after decode
     this._terRef = null;
     this._preview = null;
     this._off = null;
@@ -741,6 +878,39 @@ export class BryceRenderer {
     this._terSize = map.size;
   }
 
+  /* Decode scene.textures (data URLs) into texture-array layers, by index.
+     Async: until an image loads its layer stays neutral grey; onload
+     notifies the app so the preview re-renders with the real image. */
+  _syncTextures(scene) {
+    const gl = this.gl;
+    const list = (scene.textures || []).slice(0, MAX_TEXTURES);
+    list.forEach((tex, layer) => {
+      const key = tex.id + ':' + tex.src.length + ':' + tex.src.slice(-24);
+      if (this._texLayers[layer]?.key === key) return;
+      this._texLayers[layer] = { key, loading: true };
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const c = document.createElement('canvas');
+          c.width = TEX_SIZE; c.height = TEX_SIZE;
+          const ctx = c.getContext('2d');
+          ctx.clearRect(0, 0, TEX_SIZE, TEX_SIZE);
+          ctx.drawImage(img, 0, 0, TEX_SIZE, TEX_SIZE);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, TEX_SIZE, TEX_SIZE, 1,
+            gl.RGBA, gl.UNSIGNED_BYTE, c);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+          gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+          if (this._texLayers[layer]) this._texLayers[layer].loading = false;
+          if (this.onTexturesChanged) this.onTexturesChanged();
+        } catch (err) { console.error('texture upload failed', err); }
+      };
+      img.onerror = () => console.error('texture decode failed', tex.name);
+      img.src = tex.src;
+    });
+  }
+
   _setScene(scene, target, sampleIndex, jitter) {
     const gl = this.gl, u = this.uniforms, p = this.trace;
     gl.useProgram(p);
@@ -794,6 +964,8 @@ export class BryceRenderer {
     const invRot = new Float32Array(MAXOBJ * 9), rot = new Float32Array(MAXOBJ * 9);
     const col = new Float32Array(MAXOBJ * 3), emis = new Float32Array(MAXOBJ * 3);
     const m1 = new Float32Array(MAXOBJ * 4), m2 = new Float32Array(MAXOBJ * 4);
+    const otex = new Float32Array(MAXOBJ * 4);
+    const texIndex = new Map((scene.textures || []).slice(0, MAX_TEXTURES).map((t, i) => [t.id, i]));
     const lpos = new Float32Array(MAXLIGHT * 3), lcol = new Float32Array(MAXLIGHT * 3);
     let terIdx = -1, waterIdx = -1, nl = 0;
     for (let i = 0; i < n; i++) {
@@ -813,6 +985,9 @@ export class BryceRenderer {
       emis.set(e.map((v) => v * (mat.emissiveIntensity || 0)), i * 3);
       m1.set([mat.diffuse, mat.ambient, mat.specular, mat.metallic], i * 4);
       m2.set([mat.reflection, mat.transparency, mat.ior, mat.bump], i * 4);
+      const layer = mat.texId && texIndex.has(mat.texId) ? texIndex.get(mat.texId) : -1;
+      const mode = o.type === OBJ.picture ? TEX_MODE_ID.picture : (TEX_MODE_ID[mat.texMode] ?? 1);
+      otex.set([layer, mode, mat.texScale ?? 1, mat.texMix ?? 1], i * 4);
       if (o.type === OBJ.terrain) terIdx = i;
       if (o.type === OBJ.water) waterIdx = i;
       if (o.type === OBJ.light && nl < MAXLIGHT) {
@@ -835,17 +1010,35 @@ export class BryceRenderer {
     gl.uniform4fv(u.uObjMat1, m1);
     gl.uniform4fv(u.uObjMat2, m2);
     gl.uniform3fv(u.uObjEmis, emis);
+    gl.uniform4fv(u.uObjTex, otex);
     gl.uniform3fv(u.uLightPos, lpos);
     gl.uniform3fv(u.uLightCol, lcol);
     gl.uniform1i(u.uTerIdx, terIdx);
     gl.uniform1i(u.uWaterIdx, waterIdx);
     gl.uniform1i(u.uTerSize, scene.terrainMap ? scene.terrainMap.size : 1);
-    gl.uniform3fv(u.uTerLow, lin(scene.terrainColors.low));
-    gl.uniform3fv(u.uTerMid, lin(scene.terrainColors.mid));
-    gl.uniform3fv(u.uTerHigh, lin(scene.terrainColors.high));
+    const grad = (scene.terrainGradient && scene.terrainGradient.length >= 2)
+      ? scene.terrainGradient.slice(0, MAX_GRADIENT_STOPS)
+      : [{ at: 0, color: scene.terrainColors.low },
+         { at: 0.45, color: scene.terrainColors.mid },
+         { at: 1, color: scene.terrainColors.high }];
+    const gradAt = new Float32Array(MAX_GRADIENT_STOPS);
+    const gradCol = new Float32Array(MAX_GRADIENT_STOPS * 3);
+    grad.forEach((st, i) => {
+      gradAt[i] = st.at;
+      gradCol.set(lin(st.color), i * 3);
+    });
+    gl.uniform1i(u.uTerGradN, grad.length);
+    gl.uniform1fv(u.uTerGradAt, gradAt);
+    gl.uniform3fv(u.uTerGradCol, gradCol);
+    const midCol = lin(scene.terrainColors.mid);
+    gl.uniform3fv(u.uTerSlopeCol, midCol.map((v, i) => v * 0.35 + [0.20, 0.17, 0.15][i] * 0.65));
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.terTex);
     gl.uniform1i(u.uTerrainMap, 0);
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
+    gl.uniform1i(u.uTexArray, 2);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(this.quad);
   }
 
@@ -888,6 +1081,7 @@ export class BryceRenderer {
     const w = this.canvas.width, h = this.canvas.height;
     this.ensurePreview(w, h);
     this._uploadTerrain(scene.terrainMap);
+    this._syncTextures(scene);
     const t = this._preview;
     const out = this._drawSample(scene, t, sampleIndex, jitter);
     this._present(out.tex, w, h);
@@ -898,6 +1092,7 @@ export class BryceRenderer {
     const gl = this.gl;
     if (!this._off) throw new Error('beginOffscreen first');
     this._uploadTerrain(scene.terrainMap);
+    this._syncTextures(scene);
     this._drawSample(scene, this._off, sampleIndex, jitter);
     gl.bindVertexArray(null);
   }

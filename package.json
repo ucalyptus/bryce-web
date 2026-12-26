@@ -3,9 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Browser recreation of MetaCreations Bryce 3D (1997) — terrains, sky, materials, WebGL 2 raytracer",
+  "description": "Browser recreation of MetaCreations Bryce 3D (1997) \u2014 terrains, sky, materials, WebGL 2 raytracer",
   "scripts": {
-    "test": "node --test tests/scene.test.mjs tests/batch1.test.mjs",
+    "test": "node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs",
     "serve": "python3 -m http.server 8899"
   }
 }

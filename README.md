@@ -9,21 +9,21 @@ Live: https://bryce.ucalyptus.me
 ## What works
 
 - **Demo scenes**: Island, Chrome Torus Ocean, Fractal Island Sunset, Alien Canyon, Mars Dunes, Psychedelic Plateau — plus 🎲 Surprise Me (re-seeded composition). In the Create palette and File menu.
-- **Create**: sphere, cube, cylinder, cone, torus, pyramid, plane, disc, rock, tree, light, terrain, water. Renderer limits are enforced with warnings: **32 objects / 4 point lights** max.
+- **Create**: sphere, cube, cylinder, cone, torus, pyramid, plane, disc, rock, tree, light, terrain, water, **picture object** (upload an image; its alpha channel composites over the scene). Renderer limits are enforced with warnings: **32 objects / 4 point lights / 8 image textures** max.
 - **Edit**: object list, position / rotation / scale, rename, duplicate, delete, drop to ground, boolean union / subtract / intersect, visible + casts-shadow toggles, snap-to-grid, arrow-key nudge, F to frame. Undo/redo (50 steps) covers structural edits, slider/color gestures, and camera drags.
 - **Terrain Editor**: six generators (mountains, island, canyon, dunes, hills, plateau), octaves, seed, paintbrush with flow + hardness, blur, sharpen, erode, invert, noise, terraces, image import as heightmap, heightmap PNG export, **resolution choice (64–256)** and **16-bit heights** (no 8-bit banding; legacy 8-bit scene files still load).
 - **Sky & Fog**: 12 preset skies (varied sun azimuths), sun/moon azimuth + elevation + size + brightness + colors, Aim Sun into View, cloud cover + drift, separate haze (sky) and fog (distance), stars, sky colors, sky export/import as JSON.
-- **Materials**: 19 presets (16 in the library grid + Terrain/Water/Light), live diffuse / ambient / specular / metallic / reflection / transparency / IOR / bump / emissive controls, copy/paste material, altitude colors for terrains. Glass refracts the scene behind it and casts a translucent shadow.
-- **Camera**: perspective, panoramic (equirectangular), fisheye, orthographic — picking and wireframe overlay match the projection in every mode. FOV, roll, orbit / pan / zoom, pinch zoom + two-finger pan on touch. Dragging terrain/water orbits; dragging other objects moves them.
-- **Display**: raytraced bitmap preview (Fast/Normal/Sharp resolution switch), wireframe, wireframe over bitmap, ground grid, object wireframes, selection box, navigator, exposure control.
+- **Materials**: 20 presets (16 in the library grid + Terrain/Water/Light/Picture), live diffuse / ambient / specular / metallic / reflection / transparency / IOR / bump / emissive controls, copy/paste material. **Image textures**: upload (downscaled to 512px, embedded in the scene file), planar / box (triplanar) / spherical / cylindrical mapping, repeat + mix controls, alpha cutout compositing. Terrain colour is an **elevation gradient editor** (up to 8 stops, presets). Glass refracts the scene behind it and casts a translucent shadow.
+- **Camera**: perspective, panoramic (equirectangular), fisheye, orthographic — picking and wireframe overlay match the projection in every mode. FOV, roll, orbit / pan / zoom, pinch zoom + two-finger pan on touch, **saved camera views** (up to 8, in Control). Dragging terrain/water orbits; dragging other objects moves them. Preview progressively refines to the Quality setting after every move.
+- **Display**: raytraced bitmap preview (Fast/Normal/Sharp resolution switch), wireframe, wireframe over bitmap (Esc cycles, also in Render menu + Control palette; Render always returns to Bitmap), ground grid, object wireframes, selection box, navigator, exposure control.
 - **Render**: progressive raytracing with soft shadows (sun, moon, and point lights), **two reflection bounces**, real refraction through transparent objects, height fog; Render honours the Quality setting; Render to Disk at any size as PNG/JPEG/WebP.
-- **Animation**: timeline with keyframes for camera and selected object transforms, linear or smooth easing, playback (Space), WebM recording.
-- **Files**: save / load `.br3.json`, **autosave** in the browser (restored on reload), **share links** (scene gzipped into the URL hash), drag-and-drop scenes or heightmap images, unsaved-changes warning before replacing a scene, document size, save image.
+- **Animation**: timeline with keyframes for camera and selected object transforms, linear or smooth easing, playback (Space), WebM recording, **frame-accurate PNG sequence export** (zipped).
+- **Files**: save / load `.br3.json` (embedded textures included), **autosave** in the browser (restored on reload; warns once if storage quota is exceeded), **share links** (scene gzipped into the URL hash; warns when embedded textures make the URL very long), drag-and-drop scenes or images (picture object / texture / heightmap choice), unsaved-changes warning before replacing a scene, document size, save image.
 - **Mobile**: portrait layout with bottom palette, touch orbit/pinch/pan.
 
 ## Not included
 
-This is an independent recreation. It contains no code or assets from the original product, and it does not read binary `.br3` files. Missing from the 1997 feature set: picture objects, lattices, metaballs, Boolean group hierarchies, depth of field, motion paths, multiple terrains, texture/image maps, and `.br3` compatibility.
+This is an independent recreation. It contains no code or assets from the original product, and it does not read binary `.br3` files. Missing from the 1997 feature set: lattices, metaballs, Boolean group hierarchies, depth of field, motion paths, multiple terrains, Deep Texture Editor, and `.br3` compatibility.
 
 ## Run
 
@@ -38,7 +38,7 @@ Needs a browser with WebGL 2. On software rasterizers the preview drops to low r
 
 ```bash
 npm test
-# or: node --test tests/scene.test.mjs tests/batch1.test.mjs
+# or: node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs
 ```
 
 ## Controls

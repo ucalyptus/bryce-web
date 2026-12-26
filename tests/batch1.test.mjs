@@ -166,5 +166,5 @@ test('sky presets have fog/cloud fields and varied sun azimuth', () => {
     assert.ok(Number.isFinite(p.fogDensity), p.name);
     assert.ok(Number.isFinite(p.cloudSpeed), p.name);
   }
-  assert.equal(Object.keys(MATERIAL_PRESETS).length, 19);
+  assert.equal(Object.keys(MATERIAL_PRESETS).length, 20); // + Picture (batch 2)
 });

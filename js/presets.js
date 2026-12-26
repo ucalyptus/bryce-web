@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=4';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=5';
 
 export function hex(h) {
   const s = h.replace('#', '');

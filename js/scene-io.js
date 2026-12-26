@@ -1,9 +1,9 @@
 // Scene serialization, validation, and share-link encoding. Pure, no DOM.
-import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=4';
+import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=5';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, materialFromPreset, skyFromPreset, hex,
   TEX_MODES, makeGradient, gradientColorAt,
-} from './presets.js?v=4';
+} from './presets.js?v=5';
 
 export const MAX_OBJECTS = 32; // renderer uniform-array limit
 export const MAX_LIGHTS = 4;

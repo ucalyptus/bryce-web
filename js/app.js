@@ -1,35 +1,35 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js?v=5';
+} from './terrain.js?v=6';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
   skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
   hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js?v=5';
+} from './presets.js?v=6';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
   orbitDegreesPerPixel, clampLat,
-} from './gl-renderer.js?v=5';
+} from './gl-renderer.js?v=6';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
   MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
-} from './scene-io.js?v=5';
+} from './scene-io.js?v=6';
 import {
   createPerfState, notePassTime, adaptScale, interactionCaps,
   beginInteraction, endInteraction, isInteracting,
   calibrateFromBenchmark, sanitizePerfSettings, formatPerfMeter,
-} from './perf.js?v=5';
+} from './perf.js?v=6';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const BUILD_LABEL = 'Batch 5'; // keep in sync with ?v= asset URLs
+export const BUILD_LABEL = 'Batch 6'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -66,6 +66,11 @@ function savePerfSettings() {
   } catch { /* private mode */ }
 }
 const perf = createPerfState();
+// Phones: 30 fps interaction target (batch 6) — chasing 60 on a phone
+// GPU just shrinks the preview to mush; 33 ms/pass still feels direct.
+try {
+  if (window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 700) perf.targetMs = 33.3;
+} catch { /* keep 60 fps target */ }
 let lastActivityAt = performance.now();
 
 const canvas = $('gl');
@@ -258,14 +263,18 @@ function pulseInteraction(source, ms = 220) {
   clearTimeout(interactionDebounce);
   interactionDebounce = setTimeout(() => endInteractionMode(source), ms);
 }
-function changed() {
+function changed(opts = {}) {
   lastActivityAt = performance.now();
   if (state.previewAuto) resizeViewport(); // apply any pending adaptive scale
   if (!scene.anim.playing) state.maxSamples = previewTarget();
-  state.dirty = true;
+  // Camera-only moves (orbit/pan/zoom/keyboard camera) autosave but do
+  // NOT mark the scene dirty: batch-5 QA found demo loading prompting
+  // "unsaved changes" after merely orbiting (batch 6 fix).
+  if (!opts.cameraOnly) state.dirty = true;
   scheduleAutosave();
   touch();
 }
+function cameraChanged() { changed({ cameraOnly: true }); }
 function renderToViewport() {
   if (!renderer) { toast('WebGL 2 is not available, cannot render'); return; }
   if (state.displayMode === 'wireframe') setDisplayMode('bitmap');
@@ -277,9 +286,15 @@ function renderToViewport() {
   if (!rafId && !state.busy) rafId = requestAnimationFrame(loop);
   toast(`Rendering ${state.maxSamples} samples…`);
 }
+let syncSampleCounter = 0;
+function harvestGpuTimes() {
+  if (!renderer) return;
+  for (const ms of renderer.pollPassTimes()) notePassTime(perf, ms, 'gpu');
+}
 function loop() {
   rafId = 0;
   if (state.busy) return;
+  harvestGpuTimes();
   if (typeof document !== 'undefined' && document.hidden) return; // resume on visibilitychange
   if (resetFlag) { resetFlag = false; sampleIdx = 0; }
   if (state.displayMode === 'wireframe') {
@@ -294,36 +309,29 @@ function loop() {
     const budget = isInteracting(perf) ? 8 : 10;
     try {
       do {
-        const p0 = performance.now();
-        renderer.previewSample(scene, sampleIdx, sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx),
-          isInteracting(perf) ? 0 : 1);
-        notePassTime(perf, performance.now() - p0);
+        // True GPU timing (batch 6): timer queries harvest async in
+        // harvestGpuTimes; without the extension, time an occasional
+        // pass synchronously (first 4 for calibration, then 1 in 60)
+        // instead of feeding the EMA CPU submit time (~0 ms, batch 5).
+        syncSampleCounter++;
+        const wantSync = renderer.timingSource !== 'gpu'
+          && (perf.passes < 4 || syncSampleCounter % 60 === 0);
+        const syncMs = renderer.previewSample(scene, sampleIdx,
+          sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx),
+          isInteracting(perf) ? 0 : 1, { syncTime: wantSync });
+        if (typeof syncMs === 'number') notePassTime(perf, syncMs, 'sync');
         sampleIdx++;
       } while (sampleIdx < maxS && !isSoftware && performance.now() - t0 < budget);
+      harvestGpuTimes();
     } catch (err) {
       console.error(err);
       return;
     }
-    // First-load calibration + adaptive scale (auto mode only). Applying
-    // a new scale resizes the canvas, so do it while interacting (reset
-    // is already happening per move) or right after calibration; idle
-    // changes apply on the next changed() instead of restarting refine.
-    if (state.previewAuto && !isSoftware) {
-      if (!perf.benchmarked && perf.passes >= 4) {
-        const before = perf.autoScale;
-        calibrateFromBenchmark(perf);
-        if (perf.autoScale !== before) { resizeViewport(); resetFlag = true; }
-      } else if (isInteracting(perf)) {
-        const before = perf.autoScale;
-        adaptScale(perf, { interacting: true });
-        if (perf.autoScale !== before) resizeViewport();
-      } else {
-        adaptScale(perf, { interacting: false });
-      }
-    }
+    applyPerfAdaptation();
     drawOverlay();
     updateStatus();
     if (sampleIdx < maxS) rafId = requestAnimationFrame(loop);
+    else if (renderer.gpuTimer.pendingCount > 0) rafId = requestAnimationFrame(loop);
     else if (scene.sky.cloudSpeed > 0 && !scene.anim.playing && !isInteracting(perf)
       && performance.now() - lastActivityAt < 30000) {
       // Drifting clouds re-render at preview depth, but only while the
@@ -334,8 +342,30 @@ function loop() {
       rafId = requestAnimationFrame(loop);
     }
   } else {
+    // Refined, but GPU timer results may still be landing: calibration
+    // / adaptation must run here too or Auto never learns (batch 6).
+    applyPerfAdaptation();
     drawOverlay();
     updateStatus();
+    if (renderer.gpuTimer.pendingCount > 0) rafId = requestAnimationFrame(loop);
+  }
+}
+/* First-load calibration + adaptive scale (auto mode only). Applying a
+   new scale resizes the canvas, so do it while interacting (reset is
+   already happening per move) or right after calibration; idle changes
+   apply on the next changed() instead of restarting refine. */
+function applyPerfAdaptation() {
+  if (!state.previewAuto || isSoftware) return;
+  if (!perf.benchmarked && perf.passes >= 4) {
+    const before = perf.autoScale;
+    calibrateFromBenchmark(perf);
+    if (perf.autoScale !== before) { resizeViewport(); resetFlag = true; touch(); }
+  } else if (isInteracting(perf)) {
+    const before = perf.autoScale;
+    adaptScale(perf, { interacting: true });
+    if (perf.autoScale !== before) resizeViewport();
+  } else {
+    adaptScale(perf, { interacting: false });
   }
 }
 
@@ -372,7 +402,7 @@ function resizeViewport() {
   box.style.width = Math.max(48, Math.floor(w)) + 'px';
   box.style.height = Math.max(36, Math.floor(h)) + 'px';
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  // Keep the preview cheap; the raytracer runs per pixel. Batch 5:
+  // Keep the preview cheap; the raytracer runs per pixel. Batch 5/6:
   // user scale is the ceiling, adaptive autoScale shrinks below it when
   // measured passes are slow, interaction mode shrinks further while
   // dragging/scrubbing and restores on release.
@@ -1093,6 +1123,7 @@ function renderSky(body) {
   <div class="section-title">Atmosphere</div>
   ${range('Cloud Cover', 'data-sky', 'cloudCover', s.cloudCover, 0, 1, 0.01, 2)}
   ${range('Cloud Drift', 'data-sky', 'cloudSpeed', s.cloudSpeed || 0, 0, 1, 0.01, 2)}
+  ${range('Upper Cloud Layer', 'data-sky', 'cloudLayer2', s.cloudLayer2 ?? s.cloudCover * 0.55, 0, 1, 0.01, 2)}
   ${range('Haze (sky)', 'data-sky', 'hazeDensity', s.hazeDensity, 0, 1, 0.01, 2)}
   ${range('Fog (distance)', 'data-sky', 'fogDensity', s.fogDensity ?? s.hazeDensity, 0, 1, 0.01, 2)}
   ${range('Stars', 'data-sky', 'stars', s.stars, 0, 1, 0.01, 2)}
@@ -1232,6 +1263,13 @@ function renderMaterials(body) {
     html += `${range('Refraction (IOR)', 'data-matfield', 'ior', m.ior, 1, 2.5, 0.01, 2)}
       ${range('Emissive Glow', 'data-matfield', 'emissiveIntensity', m.emissiveIntensity, 0, 3, 0.05, 2)}`;
     if (sel.type === OBJ.light) html += `${range('Light Intensity', 'data-matfield', 'lightIntensity', m.lightIntensity, 0, 5, 0.05, 2)}`;
+    if (sel.type === OBJ.water) {
+      html += `<div class="section-title">Water Depth &amp; Shore</div>
+      ${colorRow('Deep Water Color', 'data-matcolor', 'deepColor', m.deepColor || [0.02, 0.13, 0.18])}
+      ${range('Depth Tint', 'data-matfield', 'waterDepth', m.waterDepth || 0, 0, 1, 0.01, 2)}
+      ${range('Shore Foam', 'data-matfield', 'foam', m.foam || 0, 0, 1, 0.01, 2)}
+      <div class="hint">Shallow water keeps the diffuse colour; deep water absorbs toward the deep colour. Foam bands where terrain sits just under the surface.</div>`;
+    }
     if (sel.type !== OBJ.light) {
       const textures = scene.textures || [];
       const curTex = textures.find((t) => t.id === m.texId) || null;
@@ -1391,6 +1429,7 @@ function renderMaterials(body) {
       inp.addEventListener('input', () => {
         const key = inp.dataset.matcolor;
         if (key === 'emissive') sel.mat.emissive = hex(inp.value);
+        else if (key === 'deepColor') sel.mat.deepColor = hex(inp.value);
         else sel.mat.color = hex(inp.value);
         updateMatPreview();
         changed();
@@ -1458,7 +1497,7 @@ function renderControl(body) {
     <option value="1.6" ${!state.previewAuto && state.previewScale === 1.6 ? 'selected' : ''}>Sharp (1.6×)</option>
   </select>
   <label class="hint"><input type="checkbox" id="perf-meter" ${state.perfMeter ? 'checked' : ''}> perf meter</label></div>
-  <div class="hint">Auto measures each preview pass and shrinks the internal resolution (never above Normal) so dragging stays smooth; while you drag or scrub it drops further and refines back to Quality on release. Status bar shows ms/pass + internal resolution.</div>
+  <div class="hint">Auto measures real GPU pass time (timer queries, or an occasional sync sample where unsupported) and shrinks the internal resolution (never above Normal) so dragging stays smooth; while you drag or scrub it drops further and refines back to Quality on release. Status bar shows GPU ms/pass + internal resolution + fps estimate.</div>
   ${range('Exposure', 'data-exposure', 'exposure', scene.exposure ?? 1.3, 0.2, 3, 0.05, 2)}
   <div class="section-title">Render</div>
   <div class="row"><span>Quality</span><select id="render-quality" style="width:auto">
@@ -1488,7 +1527,7 @@ function renderControl(body) {
     <button class="btn small" data-camslot="${i}">Recall</button>
     <button class="btn small" data-camslotdel="${i}" title="Delete view">×</button></div>`).join('')}`;
   body.querySelectorAll('[data-projmode]').forEach((b) => {
-    b.onclick = () => { scene.camera.mode = +b.dataset.projmode; changed(); renderPalette(); };
+    b.onclick = () => { scene.camera.mode = +b.dataset.projmode; cameraChanged(); renderPalette(); };
   });
   body.querySelectorAll('[data-displaymode]').forEach((b) => {
     b.onclick = () => setDisplayMode(b.dataset.displaymode);
@@ -1511,7 +1550,7 @@ function renderControl(body) {
       if (!sl) return;
       pushUndo();
       scene.camera = structuredClone(sl.camera);
-      changed();
+      cameraChanged();
       renderPalette();
       toast('Camera: ' + sl.name);
     };
@@ -1530,7 +1569,7 @@ function renderControl(body) {
       scene.camera[k] = v;
       const out = inp.closest('label')?.querySelector('.val');
       if (out) out.textContent = (k === 'fov' || k === 'roll') ? Math.round(v) + '°' : v.toFixed(2);
-      changed();
+      cameraChanged();
     });
   });
   const applyDoc = (w, h) => {
@@ -1868,20 +1907,50 @@ function loadSceneObject(loaded, label) {
   changed();
   state.dirty = false;
 }
+/* In-app replace confirm (batch 6): native window.confirm is
+   suppressed in some embedded/automation browsers (demo load silently
+   did nothing in batch-5 QA) and blocks the page. Accessible dialog:
+   role=alertdialog, Esc cancels, Enter confirms, focus restored. */
 function confirmReplace(what) {
-  if (!state.dirty) return true;
-  return window.confirm(`You have unsaved changes. ${what} will replace the current scene (Undo can bring it back). Continue?`);
+  if (!state.dirty) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const prevFocus = document.activeElement;
+    const dlg = openDialog(`<div class="dialog confirm-dialog" role="alertdialog" aria-modal="true"
+      aria-labelledby="confirm-title" aria-describedby="confirm-body" style="width:380px">
+      <div class="dialog-head"><span id="confirm-title">Replace current scene?</span></div>
+      <div class="dialog-body">
+        <div class="hint" id="confirm-body">You have unsaved changes. ${esc(what)} will replace the current scene (Undo can bring it back).</div>
+        <div class="dlg-foot">
+          <button class="btn" data-confirm-cancel>Cancel</button>
+          <button class="btn" data-confirm-ok>Continue</button>
+        </div>
+      </div>
+    </div>`);
+    dlg.dataset.confirmDialog = '1';
+    const done = (v) => {
+      dlg.remove();
+      if (prevFocus && prevFocus.focus) prevFocus.focus();
+      resolve(v);
+    };
+    dlg.querySelector('[data-confirm-ok]').onclick = () => done(true);
+    dlg.querySelector('[data-confirm-cancel]').onclick = () => done(false);
+    dlg.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(false); }
+      else if (e.key === 'Enter') { e.preventDefault(); done(true); }
+    });
+    dlg.querySelector('[data-confirm-cancel]').focus();
+  });
 }
-function loadDemo(id) {
-  if (!confirmReplace('Opening a demo scene')) return;
+async function loadDemo(id) {
+  if (!await confirmReplace('Opening a demo scene')) return;
   loadSceneObject(makeDemoScene(id), 'Demo: ' + (DEMO_SCENES.find((d) => d.id === id)?.name || id));
 }
-function surpriseMe() {
-  if (!confirmReplace('Surprise Me')) return;
+async function surpriseMe() {
+  if (!await confirmReplace('Surprise Me')) return;
   loadSceneObject(makeSurpriseScene(), 'Surprise scene — hit it again for another');
 }
-function newScene() {
-  if (!confirmReplace('New Scene')) return;
+async function newScene() {
+  if (!await confirmReplace('New Scene')) return;
   pushUndo();
   scene = makeDefaultScene();
   state.selected = null;
@@ -1896,7 +1965,7 @@ function newScene() {
 function resetCamera() {
   pushUndo();
   scene.camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0, dofFocus: 3.5, dofAperture: 0 };
-  changed();
+  cameraChanged();
   toast('Camera reset');
 }
 
@@ -2061,7 +2130,7 @@ function evalAnim(frame) {
   if (skyKeys.length) {
     const k = lerpTrack(skyKeys, frame), sky = scene.sky;
     for (const f of ['sunAz', 'sunEl', 'sunSize', 'sunIntensity', 'cloudCover',
-      'cloudSpeed', 'hazeDensity', 'fogDensity', 'stars',
+      'cloudSpeed', 'cloudLayer2', 'hazeDensity', 'fogDensity', 'stars',
       'moonAz', 'moonEl', 'moonSize', 'moonIntensity']) {
       if (typeof k[f] === 'number') sky[f] = k[f];
     }
@@ -2104,7 +2173,8 @@ function evalAnim(frame) {
     if (!o || !mt[id].length) continue;
     const k = lerpTrack(mt[id], frame);
     if (Array.isArray(k.color)) o.mat.color = [...k.color];
-    for (const f of ['diffuse', 'transparency', 'reflection', 'roughness', 'lightIntensity']) {
+    if (Array.isArray(k.deepColor)) o.mat.deepColor = [...k.deepColor];
+    for (const f of ['diffuse', 'transparency', 'reflection', 'roughness', 'waterDepth', 'foam', 'lightIntensity']) {
       if (typeof k[f] === 'number') o.mat[f] = k[f];
     }
   }
@@ -2127,6 +2197,7 @@ function addKey() {
     f, name: sky.name, moonOn: !!sky.moonOn,
     sunAz: sky.sunAz, sunEl: sky.sunEl, sunSize: sky.sunSize, sunIntensity: sky.sunIntensity,
     cloudCover: sky.cloudCover, cloudSpeed: sky.cloudSpeed || 0,
+    cloudLayer2: sky.cloudLayer2 ?? sky.cloudCover * 0.55,
     hazeDensity: sky.hazeDensity, fogDensity: sky.fogDensity ?? sky.hazeDensity,
     stars: sky.stars, moonAz: sky.moonAz, moonEl: sky.moonEl,
     moonSize: sky.moonSize, moonIntensity: sky.moonIntensity,
@@ -2147,6 +2218,8 @@ function addKey() {
       f, color: [...sel.mat.color], diffuse: sel.mat.diffuse,
       transparency: sel.mat.transparency, reflection: sel.mat.reflection,
       roughness: sel.mat.roughness || 0, lightIntensity: sel.mat.lightIntensity ?? 1.4,
+      waterDepth: sel.mat.waterDepth || 0, foam: sel.mat.foam || 0,
+      deepColor: [...(sel.mat.deepColor || [0.02, 0.13, 0.18])],
     });
     parts.push(sel.name + ' material');
   }
@@ -2446,7 +2519,7 @@ function openAbout() {
       <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
       <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension <b>.br3.json</b>; binary .br3 files from the 1997 software cannot be opened or saved.</div>
       <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
-      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=4). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
+      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=6). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2743,7 +2816,7 @@ function endDrag(e) {
   activePointers.delete(e.pointerId);
   if (activePointers.size === 0) endInteractionMode('viewport');
   if (activePointers.size < 2) pinch = null;
-  if (!drag) { if (pinch === null) changed(); return; }
+  if (!drag) { if (pinch === null) cameraChanged(); return; }
   const d = drag;
   drag = null;
   if ((d.mode === 'orbit' || d.mode === 'pan') && d.moved && d.before) pushUndo(d.before);
@@ -2751,10 +2824,10 @@ function endDrag(e) {
   if (d.mode === 'obj') {
     state.maxSamples = previewTarget();
     if (d.moved) { changed(); renderPalette(); }
-    else { changed(); }
+    // click-select only: selection is not scene data, don't dirty
   }
-  if (d.mode === 'orbit' && d.moved) changed();
-  if (d.mode === 'pan') changed();
+  if (d.mode === 'orbit' && d.moved) cameraChanged();
+  if (d.mode === 'pan' && d.moved) cameraChanged();
 }
 overlay.addEventListener('pointerup', endDrag);
 overlay.addEventListener('pointercancel', endDrag);
@@ -2765,6 +2838,7 @@ overlay.addEventListener('wheel', (e) => {
   pulseInteraction('wheel', 180);
   scene.camera.dist = clamp(scene.camera.dist * Math.exp(e.deltaY * 0.0012), 0.5, 40);
   state.maxSamples = previewTarget();
+  scheduleAutosave();
   touch();
 }, { passive: false });
 
@@ -2772,6 +2846,7 @@ overlay.addEventListener('wheel', (e) => {
    keyboard & file inputs
    ===================================================================== */
 document.addEventListener('keydown', (e) => {
+  if ($('modal-layer')?.querySelector('[data-confirm-dialog]')) return; // dialog owns keys
   const tag = (e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
   const k = e.key.toLowerCase();
@@ -2791,7 +2866,7 @@ document.addEventListener('keydown', (e) => {
     const ter = $('modal-layer').querySelector('[data-terrain-editor]');
     if (ter) { ter.querySelector('#ter-cancel')?.click(); return; }
     const dialogs = $('modal-layer').querySelectorAll('.dialog');
-    if (dialogs.length) { closeDialogs(); changed(); return; }
+    if (dialogs.length) { closeDialogs(); return; }
     if (state.displayMode === 'bitmap') setDisplayMode('wireframe', true);
     else if (state.displayMode === 'wireframe') setDisplayMode('wireboth', true);
     else setDisplayMode('bitmap', true);
@@ -2811,7 +2886,7 @@ document.addEventListener('keydown', (e) => {
     else if (k === 'e') c.dist = clamp(c.dist / 1.12, 0.5, 40);
     pulseInteraction('keys');
     state.maxSamples = previewTarget();
-    changed();
+    cameraChanged();
     return;
   }
   const sel = getSelected();
@@ -2819,7 +2894,7 @@ document.addEventListener('keydown', (e) => {
     pushUndo();
     scene.camera.target = [...sel.pos];
     scene.camera.dist = clamp(Math.max(...sel.scale) * 6, 1.2, 12);
-    changed();
+    cameraChanged();
     toast('Framed ' + sel.name);
     return;
   }
@@ -2848,10 +2923,10 @@ $('file-open').addEventListener('change', (e) => {
   const f = e.target.files && e.target.files[0];
   if (!f) return;
   const reader = new FileReader();
-  reader.onload = () => {
+  reader.onload = async () => {
     try {
       const loaded = deserializeScene(String(reader.result));
-      if (!confirmReplace('Opening a scene')) return;
+      if (!await confirmReplace('Opening a scene')) return;
       loadSceneObject(loaded, 'Scene loaded');
     } catch (err) {
       toast(err.message || 'Could not open that file');
@@ -2953,7 +3028,7 @@ async function boot() {
     if (/\.json$/i.test(f.name) || f.type === 'application/json') {
       try {
         const loaded = deserializeScene(await f.text());
-        if (!confirmReplace('Opening a scene')) return;
+        if (!await confirmReplace('Opening a scene')) return;
         loadSceneObject(loaded, 'Scene loaded: ' + f.name);
       } catch (err) { toast(err.message || 'Could not open that file'); }
       return;

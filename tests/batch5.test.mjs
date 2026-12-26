@@ -11,18 +11,18 @@ import {
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 5 label + ?v=5 assets everywhere', () => {
+test('version bump: Batch 6 label + ?v=6 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=5/);
-  assert.match(html, /js\/app\.js\?v=5/);
-  assert.match(html, /Batch 5/);
+  assert.match(html, /style\.css\?v=6/);
+  assert.match(html, /js\/app\.js\?v=6/);
+  assert.match(html, /Batch 6/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=5'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=6'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 5'/);
-  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=5'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 6'/);
+  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=6'/);
 });
 
 test('adaptive scale shrinks under slow passes, clamps, no oscillation', () => {
@@ -101,7 +101,7 @@ test('perf meter format', () => {
   assert.equal(formatPerfMeter(perf, 800, 600, false), '');
   for (let i = 0; i < 5; i++) notePassTime(perf, 20);
   const txt = formatPerfMeter(perf, 672, 504, true);
-  assert.match(txt, /20 ms\/pass · 672×504 · 50 spp\/s · fast/);
+  assert.match(txt, /20 ms\/pass · 672×504 · ~50 fps · 50 spp\/s · fast/); // batch 6: fps estimate
 });
 
 test('app wiring: interaction sources, release refines, meter, idle pauses', () => {
@@ -129,7 +129,7 @@ test('renderer: tier plumbing, uObjRough uploaded, hot-path guards', () => {
   const r = read('js/gl-renderer.js');
   assert.match(r, /uniform int uQualityTier/);
   assert.match(r, /'uObjRough', 'uQualityTier', 'uNumTer'/); // batch-4 bug: roughness never uploaded
-  assert.match(r, /previewSample\(scene, sampleIndex, jitter = \[0, 0\], tier = 1\)/);
+  assert.match(r, /previewSample\(scene, sampleIndex, jitter = \[0, 0\], tier = 1, opts = \{\}\)/); // batch 6: syncTime opt
   assert.match(r, /_drawSample\(scene, this\._off, sampleIndex, jitter\)/); // final = tier 1
   assert.match(r, /int maxBounce = uQualityTier == 0 \? 2 : 4/);
   assert.match(r, /length\(p - uObjPos\[i\]\) - length\(uObjScale\[i\]\) \* 1\.3/);

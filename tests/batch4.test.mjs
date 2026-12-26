@@ -1,4 +1,4 @@
-// Batch 5: sky-colour keyframe fix, key list UX, glossy reflections,
+// Batch 4: sky-colour keyframe fix, key list UX, glossy reflections,
 // accessibility, iPhone-QA mobile fixes (unified nav, toast, targets).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,17 +12,17 @@ import { glossCone } from '../js/gl-renderer.js';
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 5 label + ?v=5 assets everywhere', () => {
+test('version bump: Batch 6 label + ?v=6 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=5/);
-  assert.match(html, /js\/app\.js\?v=5/);
-  assert.match(html, /Batch 5/);
+  assert.match(html, /style\.css\?v=6/);
+  assert.match(html, /js\/app\.js\?v=6/);
+  assert.match(html, /Batch 6/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=5'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=6'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 5'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 6'/);
 });
 
 test('sky keyframes capture colours + preset name, round-trip', () => {

@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=5';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=6';
 
 export function hex(h) {
   const s = h.replace('#', '');
@@ -41,6 +41,7 @@ const MBASE = {
   diffuse: 0.85, ambient: 0.25, specular: 0.2, metallic: 0, reflection: 0.05,
   transparency: 0, ior: 1.5, bump: 0, emissive: [0, 0, 0], emissiveIntensity: 0,
   lightIntensity: 1.4, color: hex('#bfbfbf'), roughness: 0, // glossy reflection blur (batch 4); 0 = mirror
+  waterDepth: 0, foam: 0, deepColor: hex('#06222e'), // water depth tint + shore foam (batch 6)
   texId: null, texMode: 'box', texScale: 1, texMix: 1,
 };
 
@@ -55,7 +56,7 @@ export const MATERIAL_PRESETS = {
   'Chrome': { ...MBASE, color: hex('#d8dde4'), diffuse: 0.35, ambient: 0.1, specular: 0.85, metallic: 1, reflection: 0.85, roughness: 0.04 },
   'Gold': { ...MBASE, color: hex('#e8b33a'), diffuse: 0.45, ambient: 0.14, specular: 0.75, metallic: 1, reflection: 0.6, roughness: 0.16 },
   'Glass': { ...MBASE, color: hex('#cfe6ee'), diffuse: 0.3, ambient: 0.1, specular: 0.8, reflection: 0.3, transparency: 0.82, ior: 1.5, roughness: 0.03 },
-  'Water': { ...MBASE, color: hex('#16414f'), diffuse: 0.5, ambient: 0.2, specular: 0.6, reflection: 0.6, transparency: 0.3, ior: 1.33, bump: 0.1, roughness: 0.08 },
+  'Water': { ...MBASE, color: hex('#2a6a7a'), diffuse: 0.5, ambient: 0.2, specular: 0.6, reflection: 0.6, transparency: 0.3, ior: 1.33, bump: 0.1, roughness: 0.08, waterDepth: 0.65, foam: 0.55, deepColor: hex('#06222e') },
   'Rock': { ...MBASE, color: hex('#7d7568'), diffuse: 0.88, ambient: 0.26, specular: 0.08, bump: 0.55 },
   'Grass': { ...MBASE, color: hex('#4a7a2e'), diffuse: 0.9, ambient: 0.3, specular: 0.05, bump: 0.25 },
   'Wood': { ...MBASE, color: hex('#7a4a28'), diffuse: 0.85, ambient: 0.22, specular: 0.1, bump: 0.4 },
@@ -155,6 +156,9 @@ export const SKY_PRESETS = [
 for (const p of SKY_PRESETS) {
   if (p.fogDensity === undefined) p.fogDensity = p.hazeDensity;
   if (p.cloudSpeed === undefined) p.cloudSpeed = 0;
+  // Upper cloud deck (batch 6): defaults to a thinner echo of the main
+  // layer so existing presets gain depth without a new look.
+  if (p.cloudLayer2 === undefined) p.cloudLayer2 = Math.round(p.cloudCover * 0.55 * 100) / 100;
 }
 
 export function skyFromPreset(name) {

@@ -1,5 +1,6 @@
 // WebGL2 progressive ray tracer for the Bryce-style scene.
 // One fullscreen pass accumulates one sample per call.
+import { createGpuTimer } from './perf.js?v=6';
 
 export const OBJ = {
   sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
@@ -97,6 +98,7 @@ uniform vec3 uSkyZenith, uSkyHorizon, uSkyGround;
 uniform vec3 uSunDir, uSunColor, uHazeColor, uCloudColor;
 uniform vec3 uMoonDir, uMoonColor;
 uniform float uSunSize, uMoonSize, uHazeDensity, uFogDensity, uCloudCover, uCloudSpeed, uStars, uTime;
+uniform float uCloudLayer2; // upper cloud layer cover 0..1 (batch 6)
 
 const int MAXOBJ = ${MAXOBJ};
 const int MAXLIGHT = ${MAXLIGHT};
@@ -120,6 +122,8 @@ uniform vec3 uLightPos[MAXLIGHT];
 uniform vec3 uLightCol[MAXLIGHT];
 
 uniform int uWaterIdx;
+uniform vec3 uWaterDeepCol; // deep-water colour (batch 6)
+uniform vec2 uWaterParams; // x: depth tint strength, y: shore foam amount
 uniform int uNumTer;
 uniform int uObjTerLayer[MAXOBJ]; // heightmap layer per object, -1 = none
 const int MAXTER = ${MAX_TERRAINS};
@@ -354,7 +358,42 @@ vec3 skyColor(vec3 rd){
     ccol += uSunColor * pow(sd, 6.0) * 0.4;
     col = mix(col, ccol, cov * 0.88 * clamp(y*6.0, 0.0, 1.0));
   }
+  if(uCloudLayer2 > 0.001 && y > 0.0){
+    // Upper layer (batch 6, chosen over volumetric beams: one extra
+    // fbm in skyColor, no ray marching): higher, finer, drifts the
+    // other way, tinted toward zenith so it reads as a separate deck.
+    // Interaction tier uses single-octave noise instead of fbm2.
+    vec2 cuv2 = rd.xz/(y + 0.34)*3.4 + vec2(9.7, 5.2)
+      + vec2(-uTime*uCloudSpeed*0.017, uTime*uCloudSpeed*0.006);
+    float c2 = uQualityTier == 0 ? noise2(cuv2*1.7) : fbm2(cuv2);
+    float th2 = 0.86 - uCloudLayer2*0.5;
+    float cov2 = smoothstep(th2, th2 + 0.18, c2);
+    vec3 ccol2 = mix(uSkyZenith, uCloudColor, 0.62);
+    ccol2 += uSunColor * pow(sd, 8.0) * 0.3;
+    col = mix(col, ccol2, cov2 * 0.55 * clamp(y*5.0, 0.0, 1.0));
+  }
   return col;
+}
+
+/* Water depth under a surface point (batch 6): highest terrain surface
+   below the water plane at this xz, across all terrains (rotation
+   ignored, terrains are near-axis-aligned in practice). Returns a
+   large depth where no terrain is underneath (open water). */
+float waterDepthAt(vec2 xz, float waterY){
+  float bed = -1e5;
+  for(int i = 0; i < uNumObj && uNumTer > 0; i++){
+    if(uObjType[i] != 11) continue;
+    int layer = uObjTerLayer[i];
+    if(layer < 0) continue;
+    vec3 sc = uObjScale[i];
+    vec2 lxz = (xz - uObjPos[i].xz) / max(sc.xz, vec2(0.001));
+    if(abs(lxz.x) > 1.0 || abs(lxz.y) > 1.0) continue;
+    float h = terHeightLocal(layer, lxz);
+    if(h < 0.0) continue;
+    bed = max(bed, uObjPos[i].y + h * sc.y);
+  }
+  if(bed < -1e4) return 2.0;
+  return waterY - bed;
 }
 
 // ---------- scene hit ----------
@@ -570,9 +609,27 @@ vec3 tracePath(vec3 ro, vec3 rd0){
         vec4 wt = sampleObjectTexture(obj, vec3(p.x*0.22, 0.0, p.z*0.22), vec3(0.0, 1.0, 0.0), 1.0);
         wcol = mix(wcol, wt.rgb, uObjTex[obj].w);
       }
-      vec3 wc = wcol * (0.18 + 0.32*max(dot(n, uSunDir), 0.0));
+      // Depth tint + shore foam (batch 6): shallow water keeps the
+      // material colour, deep water absorbs toward uWaterDeepCol
+      // (Beer-Lambert-ish, longer path at grazing angles); foam bands
+      // where the bed is just under the surface, broken up by noise
+      // (smooth band only on the interaction tier).
+      float depth = waterDepthAt(p.xz, p.y);
+      float path = clamp(depth / max(abs(rd.y), 0.18), 0.0, 3.0);
+      float absorb = 1.0 - exp(-path * uWaterParams.x * 2.6);
+      vec3 bodyCol = mix(wcol, uWaterDeepCol, absorb);
+      vec3 wc = bodyCol * (0.18 + 0.32*max(dot(n, uSunDir), 0.0));
       vec3 hv = normalize(uSunDir - rd);
       wc += uSunColor * pow(max(dot(n, hv), 0.0), 520.0) * 0.55;
+      if(uWaterParams.y > 0.001 && depth > -0.02){
+        float band = 1.0 - smoothstep(0.0, 0.015 + uWaterParams.y*0.075, depth);
+        float breakup = uQualityTier == 0 ? 0.75
+          : smoothstep(0.32, 0.78, fbm2(p.xz*13.0 + vec2(uTime*0.05, -uTime*0.03)));
+        float foam = band * breakup * clamp(uWaterParams.y*1.6, 0.0, 1.0);
+        vec3 foamCol = mix(vec3(0.75), uCloudColor, 0.35)
+          * (0.35 + 0.5*max(dot(n, uSunDir), 0.0));
+        wc = mix(wc, foamCol, foam);
+      }
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
       accum += throughput * wc * (1.0 - krw);
       if(bounce + 1 < maxBounce){
@@ -806,6 +863,7 @@ export class BryceRenderer {
     const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
     if (!gl) throw new Error('WebGL2 is not available in this browser.');
     this.gl = gl;
+    this.gpuTimer = createGpuTimer(gl); // batch 6: true GPU pass timing
     this.floatOk = !!gl.getExtension('EXT_color_buffer_float');
     this.quad = this._makeQuad();
     this.trace = this._makeProgram(VERT, TRACE_FRAG, 'trace');
@@ -815,7 +873,8 @@ export class BryceRenderer {
       'uRes', 'uJitter', 'uSample', 'uPrev', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
       'uTanFov', 'uAspect', 'uOrthoSize', 'uProjMode', 'uDofFocus', 'uDofAperture',
       'uSkyZenith', 'uSkyHorizon', 'uSkyGround', 'uSunDir', 'uSunColor', 'uHazeColor', 'uCloudColor',
-      'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime',
+      'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime', 'uCloudLayer2',
+      'uWaterDeepCol', 'uWaterParams',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
       'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uObjTex', 'uTexArray',
       'uLightPos', 'uLightCol', 'uObjRough', 'uQualityTier', 'uNumTer',
@@ -1094,6 +1153,7 @@ export class BryceRenderer {
     gl.uniform1f(u.uHazeDensity, sky.hazeDensity);
     gl.uniform1f(u.uFogDensity, sky.fogDensity ?? sky.hazeDensity);
     gl.uniform1f(u.uCloudCover, sky.cloudCover);
+    gl.uniform1f(u.uCloudLayer2, Math.max(0, Math.min(1, Number(sky.cloudLayer2) || 0)));
     gl.uniform1f(u.uCloudSpeed, sky.cloudSpeed || 0);
     gl.uniform1f(u.uTime, (typeof performance !== 'undefined' ? performance.now() : 0) / 1000);
     gl.uniform1f(u.uStars, sky.stars);
@@ -1157,6 +1217,14 @@ export class BryceRenderer {
     gl.uniform3fv(u.uLightCol, lcol);
     gl.uniform1iv(u.uObjTerLayer, terLayer);
     gl.uniform1i(u.uWaterIdx, waterIdx);
+    {
+      const wm = waterIdx >= 0 ? visible[waterIdx].mat : null;
+      const deep = lin(wm?.deepColor || [0.02, 0.13, 0.18]);
+      gl.uniform3fv(u.uWaterDeepCol, deep);
+      gl.uniform2f(u.uWaterParams,
+        Math.max(0, Math.min(1, Number(wm?.waterDepth) || 0)),
+        Math.max(0, Math.min(1, Number(wm?.foam) || 0)));
+    }
     gl.uniform1i(u.uNumTer, terCount);
     const { terSizes, gradNs, gradAt, gradCol, slopeCol } = pk;
     terSizes.fill(1); gradNs.fill(0);
@@ -1227,16 +1295,35 @@ export class BryceRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  previewSample(scene, sampleIndex, jitter = [0, 0], tier = 1) {
+  /* Finished GPU pass times (ms) since last poll; [] when the timer
+     extension is unavailable (caller falls back to sync samples). */
+  pollPassTimes() { return this.gpuTimer.poll(); }
+  get timingSource() { return this.gpuTimer.source; }
+
+  previewSample(scene, sampleIndex, jitter = [0, 0], tier = 1, opts = {}) {
     const gl = this.gl;
     const w = this.canvas.width, h = this.canvas.height;
     this.ensurePreview(w, h);
     this._syncTerrainLayers(scene);
     this._syncTextures(scene);
     const t = this._preview;
+    // Sync fallback (no timer extension): drain the queue, then time
+    // this one pass with finish(). Caller asks rarely (first passes +
+    // every ~60) so the stall never lands on the drag path per-frame.
+    const syncTime = !!opts.syncTime && this.gpuTimer.source !== 'gpu';
+    let t0 = 0;
+    if (syncTime) { gl.finish(); t0 = performance.now(); }
+    else this.gpuTimer.begin();
     const out = this._drawSample(scene, t, sampleIndex, jitter, tier);
     this._present(out.tex, w, h);
+    if (syncTime) {
+      gl.finish();
+      gl.bindVertexArray(null);
+      return performance.now() - t0;
+    }
+    this.gpuTimer.end();
     gl.bindVertexArray(null);
+    return null;
   }
 
   offscreenSample(scene, sampleIndex, jitter = [0, 0]) {

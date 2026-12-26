@@ -1,9 +1,9 @@
 // Scene serialization, validation, and share-link encoding. Pure, no DOM.
-import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=5';
+import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=6';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, materialFromPreset, skyFromPreset, hex,
   TEX_MODES, makeGradient, gradientColorAt,
-} from './presets.js?v=5';
+} from './presets.js?v=6';
 
 export const MAX_OBJECTS = 32; // renderer uniform-array limit
 export const MAX_LIGHTS = 4;
@@ -85,8 +85,9 @@ function sanitizeMaterial(raw) {
     raw && MATERIAL_PRESETS[raw.name] ? raw.name : 'Default',
   );
   const baseColor = [...base.color];
+  const baseDeep = [...(base.deepColor || [0.02, 0.13, 0.18])]; // copy: Object.assign mutates base
   const m = Object.assign(base, raw && typeof raw === 'object' ? raw : {});
-  for (const k of ['diffuse', 'ambient', 'specular', 'metallic', 'reflection', 'transparency', 'bump', 'roughness']) {
+  for (const k of ['diffuse', 'ambient', 'specular', 'metallic', 'reflection', 'transparency', 'bump', 'roughness', 'waterDepth', 'foam']) {
     m[k] = clamp(num(m[k], base[k]), 0, 1);
   }
   m.ior = clamp(num(m.ior, 1.5), 1, 2.5);
@@ -94,6 +95,7 @@ function sanitizeMaterial(raw) {
   m.lightIntensity = clamp(num(m.lightIntensity, 1.4), 0, 6);
   m.color = color3(m.color, baseColor);
   m.emissive = color3(m.emissive, [0, 0, 0]);
+  m.deepColor = color3(m.deepColor, baseDeep);
   if (typeof m.name !== 'string') m.name = 'Default';
   m.texId = typeof m.texId === 'string' && m.texId ? m.texId.slice(0, 80) : null;
   m.texMode = TEX_MODES.includes(m.texMode) ? m.texMode : 'box';
@@ -161,6 +163,7 @@ export function sanitizeSky(raw) {
   sky.moonOn = !!sky.moonOn;
   sky.cloudCover = clamp(num(sky.cloudCover, 0.4), 0, 1);
   sky.cloudSpeed = clamp(num(sky.cloudSpeed, 0), 0, 1);
+  sky.cloudLayer2 = clamp(num(sky.cloudLayer2, sky.cloudCover * 0.55), 0, 1);
   sky.hazeDensity = clamp(num(sky.hazeDensity, 0.16), 0, 1);
   sky.fogDensity = clamp(num(sky.fogDensity, sky.hazeDensity), 0, 1);
   sky.stars = clamp(num(sky.stars, 0), 0, 1);
@@ -335,9 +338,10 @@ export function sanitizeScene(o) {
     lon: [-720, 720], lat: [-85, 88], dist: [0.5, 40], fov: [10, 120],
     sunAz: [-720, 720], sunEl: [-30, 90], cloudCover: [0, 1],
     hazeDensity: [0, 1], fogDensity: [0, 1],
-    sunSize: [0.1, 8], sunIntensity: [0, 8], cloudSpeed: [0, 1], stars: [0, 1],
+    sunSize: [0.1, 8], sunIntensity: [0, 8], cloudSpeed: [0, 1], cloudLayer2: [0, 1], stars: [0, 1],
     moonAz: [-720, 720], moonEl: [-10, 90], moonSize: [0.1, 6], moonIntensity: [0, 6],
     diffuse: [0, 1], transparency: [0, 1], reflection: [0, 1], roughness: [0, 1],
+    waterDepth: [0, 1], foam: [0, 1],
     lightIntensity: [0, 6],
   };
   const cleanKeys = (arr, fields) => (Array.isArray(arr) ? arr : [])
@@ -351,7 +355,7 @@ export function sanitizeScene(o) {
         // and evalAnim leaves the live sky colours alone for them.
         if (f === 'name') { if (typeof k[f] === 'string' && k[f]) out[f] = k[f].slice(0, 40); }
         else if (f === 'moonOn') { if (typeof k[f] === 'boolean') out[f] = k[f]; }
-        else if (['color', 'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor'].includes(f)) {
+        else if (['color', 'deepColor', 'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor'].includes(f)) {
           if (Array.isArray(k[f])) out[f] = color3(k[f], [0.75, 0.75, 0.75]);
         }
         else if (f === 'target' || f === 'pos' || f === 'rot' || f === 'scale') {
@@ -376,7 +380,7 @@ export function sanitizeScene(o) {
       camera: cleanKeys(tracks.camera, ['lon', 'lat', 'dist', 'fov', 'target']),
       objects: {},
       sky: cleanKeys(tracks.sky, ['name', 'moonOn', 'sunAz', 'sunEl', 'sunSize', 'sunIntensity',
-        'cloudCover', 'cloudSpeed', 'hazeDensity', 'fogDensity', 'stars',
+        'cloudCover', 'cloudSpeed', 'cloudLayer2', 'hazeDensity', 'fogDensity', 'stars',
         'moonAz', 'moonEl', 'moonSize', 'moonIntensity',
         'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor']),
       materials: {},
@@ -394,7 +398,7 @@ export function sanitizeScene(o) {
     for (const [id, keys] of Object.entries(tracks.materials)) {
       if (scene.objects.some((ob) => ob.id === id)) {
         scene.anim.tracks.materials[id] =
-          cleanKeys(keys, ['color', 'diffuse', 'transparency', 'reflection', 'roughness', 'lightIntensity']);
+          cleanKeys(keys, ['color', 'deepColor', 'diffuse', 'transparency', 'reflection', 'roughness', 'waterDepth', 'foam', 'lightIntensity']);
       }
     }
   }

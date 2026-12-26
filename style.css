@@ -367,3 +367,7 @@ canvas:focus-visible, .objrow:focus-visible, .swatch:focus-visible {
   #timeline .btn { min-height: 44px; }
   .key-chip .btn { min-height: 40px; min-width: 40px; }
 }
+
+/* In-app replace confirm (batch 6) */
+.confirm-dialog .btn { min-height: 40px; padding: 6px 14px; }
+.confirm-dialog .btn:focus-visible { outline: 2px solid #1c4ed8; outline-offset: 2px; }

@@ -1,9 +1,9 @@
 // Scene serialization, validation, and share-link encoding. Pure, no DOM.
-import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js';
+import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=3';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, materialFromPreset, skyFromPreset, hex,
   TEX_MODES, makeGradient, gradientColorAt,
-} from './presets.js';
+} from './presets.js?v=3';
 
 export const MAX_OBJECTS = 32; // renderer uniform-array limit
 export const MAX_LIGHTS = 4;
@@ -11,6 +11,8 @@ export const MAX_TEXTURES = 8; // texture-array layers in the raytracer
 export const MAX_TEXTURE_CHARS = 900000; // per embedded data URL (~675 KB binary)
 export const MAX_GRADIENT_STOPS = 8;
 export const MAX_CAMERA_SLOTS = 8;
+export const MAX_TERRAINS = 4; // heightmap texture-array layers (batch 3)
+export const MAX_KEYS_PER_TRACK = 600;
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const num = (v, fallback) => (Number.isFinite(+v) ? +v : fallback);
@@ -47,12 +49,34 @@ export function b64urlDecode(str) {
 export function serializeScene(scene) {
   const c = structuredClone(scene);
   c.anim.playing = false;
-  delete c.terrainMap.data;
+  // Per-terrain heightmaps (batch 3): pack each terrain object's own map.
+  let firstTerrain = null;
+  (scene.objects || []).forEach((o, i) => {
+    const co = c.objects[i];
+    if (!co) return;
+    if (o.type === OBJ.terrain && o.terrain && o.terrain.bytes) {
+      if (!firstTerrain) firstTerrain = o;
+      co.terrain = {
+        size: o.terrain.size,
+        bits: 16,
+        bytes: b64encode(o.terrain.bytes),
+        gradient: structuredClone(o.terrain.gradient || scene.terrainGradient || []),
+      };
+    } else {
+      delete co.terrain;
+    }
+  });
+  // Legacy mirror of the first terrain, so batch<=2 builds can still
+  // open the scene (they will show just that one terrain).
+  const legacy = (firstTerrain && firstTerrain.terrain) || scene.terrainMap;
   c.terrainMap = {
-    size: scene.terrainMap.size,
+    size: legacy.size,
     bits: 16,
-    bytes: b64encode(scene.terrainMap.bytes),
+    bytes: b64encode(legacy.bytes),
   };
+  if (firstTerrain && firstTerrain.terrain && firstTerrain.terrain.gradient) {
+    c.terrainGradient = structuredClone(firstTerrain.terrain.gradient);
+  }
   return JSON.stringify(c);
 }
 
@@ -154,6 +178,8 @@ export function sanitizeCamera(raw) {
     fov: clamp(num(cam.fov, 42), 10, 120),
     roll: clamp(num(cam.roll, 0), -180, 180),
     mode: [0, 1, 2, 3].includes(cam.mode) ? cam.mode : 0,
+    dofFocus: clamp(num(cam.dofFocus, 3.5), 0.2, 40),
+    dofAperture: clamp(num(cam.dofAperture, 0), 0, 1),
   };
 }
 export function sanitizeCameraSlots(raw) {
@@ -164,6 +190,34 @@ export function sanitizeCameraSlots(raw) {
       name: typeof sl.name === 'string' && sl.name ? sl.name.slice(0, 40) : `View ${i + 1}`,
       camera: sanitizeCamera(sl.camera),
     }));
+}
+
+/* Decode one packed heightmap record {size,bits,bytes,gradient?}.
+   Returns null on anything malformed; never throws on hostile input. */
+export function sanitizeTerrainData(raw, fallbackGradient) {
+  if (!raw || typeof raw !== 'object' || typeof raw.bytes !== 'string') return null;
+  // A 512x512 16-bit map is ~700 KB of base64; reject absurd payloads.
+  if (raw.bytes.length > 1200000) return null;
+  try {
+    const bytes = b64decode(raw.bytes);
+    const bits = raw.bits === 16 ? 16 : 8;
+    const cells = bits === 16 ? Math.floor(bytes.length / 2) : bytes.length;
+    const size = clamp(Math.round(num(raw.size, Math.sqrt(cells))), 8, 512);
+    if (cells < size * size) return null;
+    const data = bits === 16
+      ? fromBytes16(bytes.subarray(0, size * size * 2))
+      : fromBytes(bytes.subarray(0, size * size));
+    for (let i = 0; i < data.length; i++) {
+      if (!Number.isFinite(data[i])) data[i] = 0;
+      data[i] = clamp(data[i], 0, 1);
+    }
+    return {
+      size, data, bytes: toBytes16(data),
+      gradient: Array.isArray(raw.gradient)
+        ? sanitizeGradient(raw.gradient, null)
+        : (fallbackGradient ? structuredClone(fallbackGradient) : sanitizeGradient(null, null)),
+    };
+  } catch { return null; }
 }
 
 function sanitizeObject(raw, i) {
@@ -215,41 +269,59 @@ export function sanitizeScene(o) {
   };
   scene.exposure = clamp(num(o.exposure, 1.3), 0.2, 3);
 
-  // terrain: 16-bit (current) or 8-bit (legacy) packed heights
-  let terrainMap = null;
-  if (o.terrainMap && typeof o.terrainMap.bytes === 'string') {
-    try {
-      const bytes = b64decode(o.terrainMap.bytes);
-      const bits = o.terrainMap.bits === 16 ? 16 : 8;
-      const cells = bits === 16 ? Math.floor(bytes.length / 2) : bytes.length;
-      const size = clamp(Math.round(num(o.terrainMap.size, Math.sqrt(cells))), 8, 512);
-      if (cells >= size * size) {
-        const data = bits === 16
-          ? fromBytes16(bytes.subarray(0, size * size * 2))
-          : fromBytes(bytes.subarray(0, size * size));
-        terrainMap = { size, data, bytes: toBytes16(data) };
-      }
-    } catch { terrainMap = null; }
-  }
+  // Legacy single heightmap (16-bit current / 8-bit old files). Batch-3
+  // scenes also carry a per-terrain map on each terrain object; the
+  // legacy map is the first terrain's mirror and the fallback for
+  // scenes saved before multiple terrains existed.
+  let terrainMap = sanitizeTerrainData(o.terrainMap, scene.terrainGradient);
   if (!terrainMap) {
     const size = 128;
     const data = generateTerrain({ size, preset: 'island', seed: 3 });
-    terrainMap = { size, data, bytes: toBytes16(data) };
+    terrainMap = { size, data, bytes: toBytes16(data), gradient: scene.terrainGradient };
   }
   scene.terrainMap = terrainMap;
 
   const seen = new Set();
   scene.objects = [];
-  let terrains = 0, waters = 0;
+  let terrains = 0, waters = 0, droppedTerrains = 0;
   o.objects.forEach((raw, i) => {
     const ob = sanitizeObject(raw, i);
     if (!ob) return;
-    if (ob.type === OBJ.terrain && ++terrains > 1) return; // one heightmap
+    if (ob.type === OBJ.terrain && ++terrains > MAX_TERRAINS) { droppedTerrains++; return; }
     if (ob.type === OBJ.water && ++waters > 1) return;
     if (seen.has(ob.id)) ob.id = `${ob.id}_${i}`;
     seen.add(ob.id);
+    if (ob.type === OBJ.terrain) {
+      const own = sanitizeTerrainData(raw.terrain, null);
+      if (own) ob.terrain = own;
+      else if (terrains === 1) {
+        // legacy scene: first terrain adopts the scene-level map/gradient
+        ob.terrain = { size: terrainMap.size, data: terrainMap.data,
+          bytes: terrainMap.bytes, gradient: scene.terrainGradient };
+      } else {
+        const size = 128;
+        const data = generateTerrain({ size, preset: 'hills', seed: 31 + terrains * 17 });
+        ob.terrain = { size, data, bytes: toBytes16(data),
+          gradient: structuredClone(scene.terrainGradient) };
+      }
+    }
     scene.objects.push(ob);
   });
+  scene.droppedTerrains = droppedTerrains;
+  // Legacy mirrors follow the first surviving terrain.
+  const firstTer = scene.objects.find((ob) => ob.type === OBJ.terrain);
+  if (firstTer && firstTer.terrain) {
+    scene.terrainMap = { size: firstTer.terrain.size, data: firstTer.terrain.data,
+      bytes: firstTer.terrain.bytes };
+    if (firstTer.terrain.gradient) {
+      scene.terrainGradient = firstTer.terrain.gradient;
+      scene.terrainColors = {
+        low: gradientColorAt(scene.terrainGradient, 0),
+        mid: gradientColorAt(scene.terrainGradient, 0.45),
+        high: gradientColorAt(scene.terrainGradient, 1),
+      };
+    }
+  }
   scene.truncatedObjects = Math.max(0, scene.objects.length - MAX_OBJECTS);
   scene.objects = scene.objects.slice(0, MAX_OBJECTS);
   const texIds = new Set(scene.textures.map((t) => t.id));
@@ -259,16 +331,31 @@ export function sanitizeScene(o) {
 
   const a = o.anim && typeof o.anim === 'object' ? o.anim : {};
   const tracks = a.tracks && typeof a.tracks === 'object' ? a.tracks : {};
+  const FIELD_CLAMPS = {
+    lon: [-720, 720], lat: [-85, 88], dist: [0.5, 40], fov: [10, 120],
+    sunAz: [-720, 720], sunEl: [-30, 90], cloudCover: [0, 1],
+    hazeDensity: [0, 1], fogDensity: [0, 1],
+    diffuse: [0, 1], transparency: [0, 1], reflection: [0, 1],
+  };
   const cleanKeys = (arr, fields) => (Array.isArray(arr) ? arr : [])
     .filter((k) => k && Number.isFinite(+k.f))
+    .slice(0, MAX_KEYS_PER_TRACK)
     .map((k) => {
-      const out = { f: Math.max(0, Math.round(+k.f)) };
+      const out = { f: clamp(Math.round(+k.f), 0, 100000) };
       for (const f of fields) {
-        if (f === 'target' || f === 'pos' || f === 'rot' || f === 'scale') out[f] = vec3(k[f], [0, 0, 0]);
-        else out[f] = num(k[f], 0);
+        if (f === 'color') out[f] = color3(k[f], [0.75, 0.75, 0.75]);
+        else if (f === 'target' || f === 'pos' || f === 'rot' || f === 'scale') {
+          out[f] = vec3(k[f], f === 'scale' ? [1, 1, 1] : [0, 0, 0])
+            .map((v) => clamp(v, f === 'scale' ? 0.02 : -30, f === 'scale' ? 6 : 30));
+        } else {
+          const [lo, hi] = FIELD_CLAMPS[f] || [-1e6, 1e6];
+          out[f] = clamp(num(k[f], 0), lo, hi);
+        }
       }
       return out;
-    });
+    })
+    .sort((x, y) => x.f - y.f)
+    .filter((k, i, arr) => i === 0 || k.f !== arr[i - 1].f);
   scene.anim = {
     fps: clamp(Math.round(num(a.fps, 12)), 1, 60),
     frames: clamp(Math.round(num(a.frames, 60)), 2, 600),
@@ -278,6 +365,8 @@ export function sanitizeScene(o) {
     tracks: {
       camera: cleanKeys(tracks.camera, ['lon', 'lat', 'dist', 'fov', 'target']),
       objects: {},
+      sky: cleanKeys(tracks.sky, ['sunAz', 'sunEl', 'cloudCover', 'hazeDensity', 'fogDensity']),
+      materials: {},
     },
   };
   scene.anim.frame = clamp(Math.round(num(a.frame, 0)), 0, scene.anim.frames - 1);
@@ -285,6 +374,14 @@ export function sanitizeScene(o) {
     for (const [id, keys] of Object.entries(tracks.objects)) {
       if (scene.objects.some((ob) => ob.id === id)) {
         scene.anim.tracks.objects[id] = cleanKeys(keys, ['pos', 'rot', 'scale']);
+      }
+    }
+  }
+  if (tracks.materials && typeof tracks.materials === 'object') {
+    for (const [id, keys] of Object.entries(tracks.materials)) {
+      if (scene.objects.some((ob) => ob.id === id)) {
+        scene.anim.tracks.materials[id] =
+          cleanKeys(keys, ['color', 'diffuse', 'transparency', 'reflection']);
       }
     }
   }

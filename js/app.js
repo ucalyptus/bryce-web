@@ -1,28 +1,30 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js';
+} from './terrain.js?v=3';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
-  skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, hex, rgbToHex, rgbCss,
+  skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
+  hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js';
+} from './presets.js?v=3';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
   orbitDegreesPerPixel, clampLat,
-} from './gl-renderer.js';
+} from './gl-renderer.js?v=3';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
-  MAX_CAMERA_SLOTS, sanitizeSky, zipStore,
-} from './scene-io.js';
+  MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
+} from './scene-io.js?v=3';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+export const BUILD_LABEL = 'Batch 3'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -67,6 +69,28 @@ try {
    small helpers
    ===================================================================== */
 function getSelected() { return scene.objects.find((o) => o.id === state.selected) || null; }
+function terrainObjects() { return scene.objects.filter((o) => o.type === OBJ.terrain); }
+function terrainOf(o) {
+  if (!o) return null;
+  if (!o.terrain || !o.terrain.data) {
+    o.terrain = { size: scene.terrainMap.size, data: scene.terrainMap.data,
+      bytes: scene.terrainMap.bytes, gradient: scene.terrainGradient };
+  }
+  return o.terrain;
+}
+function selectedTerrain() {
+  const sel = getSelected();
+  return (sel && sel.type === OBJ.terrain) ? sel : (terrainObjects()[0] || null);
+}
+/* Legacy scene-level mirrors follow the first terrain (old files/tools). */
+function syncLegacyTerrain() {
+  const first = terrainObjects()[0];
+  if (!first) return;
+  const map = terrainOf(first);
+  scene.terrainMap = { size: map.size, data: map.data, bytes: map.bytes };
+  if (map.gradient) scene.terrainGradient = map.gradient;
+  syncTerrainColors();
+}
 function toast(msg) {
   const t = $('toast');
   t.textContent = msg;
@@ -240,11 +264,12 @@ function updateStatus() {
   const rendering = state.displayMode !== 'wireframe' && sampleIdx < state.maxSamples;
   const lights = scene.objects.filter((o) => o.type === OBJ.light).length;
   const capWarn = scene.objects.length >= MAX_OBJECTS ? ` · ⚠ ${MAX_OBJECTS}-object limit`
-    : lights > MAX_LIGHTS ? ` · ⚠ only ${MAX_LIGHTS} lights render` : '';
+    : lights > MAX_LIGHTS ? ` · ⚠ only ${MAX_LIGHTS} lights render`
+    : terrainObjects().length > MAX_TERRAINS ? ` · ⚠ only ${MAX_TERRAINS} terrains render` : '';
   const ready = rendering ? `Rendering ${sampleIdx}/${state.maxSamples}` : 'Ready';
   left.textContent = `${ready} · ${scene.objects.length} object${scene.objects.length === 1 ? '' : 's'}${suffix} · ${state.displayMode === 'bitmap' ? 'Bitmap' : state.displayMode === 'wireframe' ? 'Wireframe' : 'Wireframe/Bitmap'}${capWarn}`;
   const c = scene.camera;
-  right.textContent = `lon ${c.lon.toFixed(0)}° lat ${c.lat.toFixed(0)}° dist ${c.dist.toFixed(2)} · ${sampleIdx} spp`;
+  right.textContent = `${BUILD_LABEL} · lon ${c.lon.toFixed(0)}° lat ${c.lat.toFixed(0)}° dist ${c.dist.toFixed(2)} · ${sampleIdx} spp`;
   if (rendering) { badge.hidden = false; badge.textContent = `Rendering ${sampleIdx}/${state.maxSamples} spp`; }
   else badge.hidden = true;
 }
@@ -256,12 +281,12 @@ function resizeViewport() {
   const vp = $('viewport'), box = $('viewbox');
   if (!vp || !box) return;
   const ar = scene.doc.width / scene.doc.height;
-  const availW = Math.max(120, vp.clientWidth - 16);
-  const availH = Math.max(90, vp.clientHeight - 16);
+  const availW = Math.max(60, vp.clientWidth - 12);
+  const availH = Math.max(45, vp.clientHeight - 12);
   let w = availW, h = w / ar;
   if (h > availH) { h = availH; w = h * ar; }
-  box.style.width = Math.max(80, Math.floor(w)) + 'px';
-  box.style.height = Math.max(60, Math.floor(h)) + 'px';
+  box.style.width = Math.max(48, Math.floor(w)) + 'px';
+  box.style.height = Math.max(36, Math.floor(h)) + 'px';
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
   // keep the preview cheap; the raytracer runs per pixel
   const factor = (isSoftware ? 0.28 : Math.min(1, 700 / Math.max(1, w))) * state.previewScale;
@@ -305,13 +330,13 @@ function raySphere(ro, rd, c, r) {
 }
 function pickRadius(o) {
   switch (o.kind) {
-    case 'box': case 'plane': case 'picture': return 1.75 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
-    case 'cylinder': case 'cone': return 1.45 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
-    case 'torus': return 1.1 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
-    case 'pyramid': case 'tree': case 'rock': return 1.25 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
-    case 'disc': return 1.1 * Math.max(o.scale[0], o.scale[2]);
-    case 'light': return 0.35;
-    default: return 1.15 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'box': case 'plane': case 'picture': return 1.18 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'cylinder': case 'cone': return 1.08 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'torus': return 1.02 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'pyramid': case 'tree': case 'rock': return 1.05 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'disc': return 1.0 * Math.max(o.scale[0], o.scale[2]);
+    case 'light': return 0.3;
+    default: return 1.0 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
   }
 }
 function pickObject(px, py) {
@@ -337,8 +362,8 @@ function pickObject(px, py) {
         const p = [ray.ro[0] + ray.rd[0] * tt, y, ray.ro[2] + ray.rd[2] * tt];
         const dx = (p[0] - o.pos[0]) / o.scale[0], dz = (p[2] - o.pos[2]) / o.scale[2];
         if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
-          const h = terrainHeightAt(scene, p[0], p[2]);
-          if (Math.abs(p[1] - h) < 0.14 * o.scale[1]) { t = tt; break; }
+          const h = terrainHeightAtObject(scene, o, p[0], p[2]);
+          if (h !== null && Math.abs(p[1] - h) < 0.14 * o.scale[1]) { t = tt; break; }
         }
       }
     } else {
@@ -399,7 +424,7 @@ function wirePolylines(o) {
     P.push([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0], [-1, -1, 0]]);
     P.push([[-1, -1, 0], [1, 1, 0]], [[1, -1, 0], [-1, 1, 0]]);
   } else if (k === 'terrain') {
-    const n = 16, map = scene.terrainMap;
+    const n = 16, map = terrainOf(o);
     for (let j = 0; j <= n; j++) {
       const row = [];
       for (let i = 0; i <= n; i++) {
@@ -526,16 +551,16 @@ function drawNavigator() {
   const R = 2.6;
   const toX = (x) => W / 2 + (x / R) * (W / 2 - 6);
   const toY = (z) => H / 2 + (z / R) * (H / 2 - 6);
-  // terrain extent
-  const ter = scene.objects.find((o) => o.type === OBJ.terrain);
-  if (ter) {
-    ctx.fillStyle = '#9a9475';
+  // terrain extents (all terrains)
+  ctx.fillStyle = '#9a9475';
+  for (const ter of terrainObjects()) {
     ctx.fillRect(toX(ter.pos[0] - ter.scale[0]), toY(ter.pos[2] - ter.scale[2]), (ter.scale[0] * 2 / R) * (W / 2 - 6), (ter.scale[2] * 2 / R) * (H / 2 - 6));
   }
+  const ter = terrainObjects()[0] || null;
   const water = scene.objects.find((o) => o.type === OBJ.water);
   if (water) { ctx.fillStyle = 'rgba(80,130,160,.35)'; ctx.fillRect(4, 4, W - 8, H - 8); }
   for (const o of scene.objects) {
-    if (o === ter || o === water) continue;
+    if (o.type === OBJ.terrain || o === water) continue;
     const x = toX(o.pos[0]), y = toY(o.pos[2]);
     ctx.fillStyle = o.id === state.selected ? '#111' : (o.type === OBJ.light ? '#d9a52c' : '#6e3a1e');
     ctx.beginPath(); ctx.arc(x, y, o.id === state.selected ? 3 : 2, 0, Math.PI * 2); ctx.fill();
@@ -671,12 +696,24 @@ function addObject(kind) {
     return;
   }
   if (kind === 'terrain') {
-    const t = scene.objects.find((o) => o.type === OBJ.terrain);
-    if (t) { select(t.id); toast('Scene already has a terrain'); return; }
+    const existing = terrainObjects();
+    if (existing.length >= MAX_TERRAINS) {
+      select(existing[existing.length - 1].id);
+      toast(`Terrain limit reached (${MAX_TERRAINS} heightmaps render). Delete one first.`);
+      return;
+    }
     pushUndo();
-    const o = makeObject(scene, 'terrain', { name: 'Terrain' });
-    o.pos = [0, 0, 0];
-    scene.objects.push(o); select(o.id); changed(); renderPalette(); return;
+    const o = makeObject(scene, 'terrain');
+    o.name = uniqueName('Terrain');
+    const spots = [[0, 0], [2.0, -0.7], [-2.0, -0.8], [0.5, 2.1]];
+    const [tx, tz] = spots[existing.length % spots.length];
+    o.pos = [tx, 0, tz];
+    if (existing.length) o.scale = [1.05, 0.36, 1.05];
+    scene.objects.push(o);
+    syncLegacyTerrain();
+    select(o.id); changed(); renderPalette();
+    toast(`Terrain ${existing.length + 1}/${MAX_TERRAINS} added — Edit Terrain edits the selected one`);
+    return;
   }
   if (kind === 'water') {
     const w = scene.objects.find((o) => o.type === OBJ.water);
@@ -721,8 +758,12 @@ function uniqueName(base) {
 function duplicateSelected() {
   const s = getSelected();
   if (!s) { toast('Select an object first'); return; }
-  if (s.type === OBJ.terrain || s.type === OBJ.water) {
-    toast('Terrain and water are single-use and cannot be duplicated');
+  if (s.type === OBJ.water) {
+    toast('Water is single-use and cannot be duplicated');
+    return;
+  }
+  if (s.type === OBJ.terrain && terrainObjects().length >= MAX_TERRAINS) {
+    toast(`Terrain limit reached (${MAX_TERRAINS} heightmaps render). Delete one first.`);
     return;
   }
   if (scene.objects.length >= MAX_OBJECTS) {
@@ -737,7 +778,8 @@ function duplicateSelected() {
   const c = structuredClone(s);
   c.id = s.id + '_c' + Math.floor(Math.random() * 9999);
   c.name = uniqueName(s.name + ' copy');
-  c.pos[0] += 0.3; c.pos[2] += 0.12;
+  if (c.type === OBJ.terrain) { c.pos[0] += 1.6; c.pos[2] += 0.5; }
+  else { c.pos[0] += 0.3; c.pos[2] += 0.12; }
   scene.objects.push(c);
   select(c.id);
   changed();
@@ -749,6 +791,8 @@ function deleteSelected() {
   pushUndo();
   scene.objects = scene.objects.filter((o) => o.id !== s.id);
   delete scene.anim.tracks.objects[s.id];
+  if (scene.anim.tracks.materials) delete scene.anim.tracks.materials[s.id];
+  syncLegacyTerrain();
   state.selected = null;
   changed();
   renderPalette();
@@ -796,12 +840,12 @@ function renderCreate(body) {
     `<button class="tile" data-kind="${k}" title="${v.label}"><span class="ic">${v.icon}</span><span>${v.label}</span></button>`).join('')}</div>
     <div class="hint">Click a tool to place an object. Picture asks for an image (alpha channel composites). You can also drop an image file onto the window.</div>
     <label class="row"><input type="checkbox" id="pref-view" ${state.createInView ? 'checked' : ''}><span>Create objects within view</span></label>
-    <div class="hint">Unchecked: new objects go to the world center. Terrain and water are single-use: click again to select the existing one.</div>
+    <div class="hint">Unchecked: new objects go to the world center. Up to ${MAX_TERRAINS} terrains, each with its own heightmap and gradient; water is single-use.</div>
     <div class="section-title">Demo Scenes</div>
     <div class="grid3">${DEMO_SCENES.map((d) =>
       `<button class="tile demo" data-demo="${d.id}" title="${esc(d.hint)}"><span class="ic">⛰</span><span>${esc(d.name)}</span></button>`).join('')}</div>
     <button class="btn" id="surprise">🎲 Surprise Me</button>
-    <div class="hint">Demo scenes replace the current scene (Undo brings it back). Drag to orbit — terrain and water don't block orbiting; drag a selected object to move it.</div>`;
+    <div class="hint">Demo scenes replace the current scene (Undo brings it back). Drag to orbit — clicking an object selects it; drag the selected object to move it (Alt-drag moves any object vertically).</div>`;
   body.querySelectorAll('[data-kind]').forEach((b) => { b.onclick = () => addObject(b.dataset.kind); });
   body.querySelector('#pref-view').onchange = (e) => { state.createInView = e.target.checked; };
   body.querySelectorAll('[data-demo]').forEach((b) => { b.onclick = () => loadDemo(b.dataset.demo); });
@@ -1018,8 +1062,8 @@ function updateMatPreview() {
   p.style.background = `radial-gradient(circle at 34% 28%, ${rgbCss(c.map((v) => Math.min(1, v * 0.45 + 0.55)))}, ${rgbCss(c)} 48%, ${rgbCss(c.map((v) => v * 0.15))} 100%)`;
 }
 let matClipboard = null;
-function syncTerrainColors() {
-  const g = scene.terrainGradient;
+function syncTerrainColors(grad) {
+  const g = grad || scene.terrainGradient;
   if (!g || g.length < 2) return;
   scene.terrainColors = {
     low: gradientColorAt(g, 0), mid: gradientColorAt(g, 0.45), high: gradientColorAt(g, 1),
@@ -1038,7 +1082,7 @@ function renderMaterials(body) {
   if (sel) {
     html += `<div class="section-title">${esc(sel.name)}</div>`;
     if (sel.type === OBJ.terrain) {
-      const grad = scene.terrainGradient || [];
+      const grad = terrainOf(sel).gradient || [];
       html += `<div class="section-title">Elevation Gradient</div>
         <div class="grad-bar" style="background:${gradientCss(grad)}"></div>
         <div class="row"><select id="grad-preset" style="width:auto">
@@ -1054,7 +1098,7 @@ function renderMaterials(body) {
           <button class="btn small" data-graddel="${i}" ${grad.length <= 2 ? 'disabled' : ''} title="Remove stop">×</button>
         </div>`;
       });
-      html += `<div class="hint">Colour by elevation, low (left) to high (right). Steep slopes blend to rock.</div>`;
+      html += `<div class="hint">Colour by elevation for ${esc(sel.name)}, low (left) to high (right). Each terrain has its own gradient. Steep slopes blend to rock.</div>`;
     } else {
       html += `<div class="row"><div class="mat-preview" id="mat-preview" style="background:${matSwatchCss(sel.mat.name || 'Default')}"></div><div class="grow">
         ${colorRow('Diffuse Color', 'data-matcolor', 'color', sel.mat.color)}
@@ -1126,21 +1170,21 @@ function renderMaterials(body) {
   if (sel) {
     body.querySelectorAll('input[data-gradcolor]').forEach((inp) => {
       inp.addEventListener('input', () => {
-        scene.terrainGradient[+inp.dataset.gradcolor].color = hex(inp.value);
-        syncTerrainColors();
+        terrainOf(sel).gradient[+inp.dataset.gradcolor].color = hex(inp.value);
+        syncLegacyTerrain();
         const bar = body.querySelector('.grad-bar');
-        if (bar) bar.style.background = gradientCss(scene.terrainGradient);
+        if (bar) bar.style.background = gradientCss(terrainOf(sel).gradient);
         changed();
       });
     });
     body.querySelectorAll('input[data-gradat]').forEach((inp) => {
       inp.addEventListener('input', () => {
         const i = +inp.dataset.gradat;
-        scene.terrainGradient[i].at = +inp.value / 100;
-        scene.terrainGradient.sort((a, b) => a.at - b.at);
-        syncTerrainColors();
+        terrainOf(sel).gradient[i].at = +inp.value / 100;
+        terrainOf(sel).gradient.sort((a, b) => a.at - b.at);
+        syncLegacyTerrain();
         const bar = body.querySelector('.grad-bar');
-        if (bar) bar.style.background = gradientCss(scene.terrainGradient);
+        if (bar) bar.style.background = gradientCss(terrainOf(sel).gradient);
         const out = inp.closest('.grad-stop')?.querySelector('.val');
         if (out) out.textContent = inp.value + '%';
         changed();
@@ -1149,21 +1193,21 @@ function renderMaterials(body) {
     });
     body.querySelectorAll('[data-graddel]').forEach((b) => {
       b.onclick = () => {
-        if (scene.terrainGradient.length <= 2) return;
+        if (terrainOf(sel).gradient.length <= 2) return;
         pushUndo();
-        scene.terrainGradient.splice(+b.dataset.graddel, 1);
-        syncTerrainColors();
+        terrainOf(sel).gradient.splice(+b.dataset.graddel, 1);
+        syncLegacyTerrain();
         changed();
         renderPalette();
       };
     });
     const gradAdd = body.querySelector('#grad-add');
     if (gradAdd) gradAdd.onclick = () => {
-      if (scene.terrainGradient.length >= MAX_GRADIENT_STOPS) return;
+      if (terrainOf(sel).gradient.length >= MAX_GRADIENT_STOPS) return;
       pushUndo();
-      scene.terrainGradient.push({ at: 0.5, color: gradientColorAt(scene.terrainGradient, 0.5) });
-      scene.terrainGradient.sort((a, b) => a.at - b.at);
-      syncTerrainColors();
+      terrainOf(sel).gradient.push({ at: 0.5, color: gradientColorAt(terrainOf(sel).gradient, 0.5) });
+      terrainOf(sel).gradient.sort((a, b) => a.at - b.at);
+      syncLegacyTerrain();
       changed();
       renderPalette();
     };
@@ -1172,8 +1216,8 @@ function renderMaterials(body) {
       const g = gradientFromPreset(e.target.value);
       if (!g) return;
       pushUndo();
-      scene.terrainGradient = g;
-      syncTerrainColors();
+      terrainOf(sel).gradient = g;
+      syncLegacyTerrain();
       changed();
       renderPalette();
       toast('Terrain gradient: ' + e.target.value);
@@ -1263,11 +1307,15 @@ function renderMaterials(body) {
 function renderControl(body) {
   const c = scene.camera, d = scene.doc, a = scene.anim;
   body.innerHTML = `<div class="section-title">Camera</div>
-  <div class="row">${[['Perspective', 0], ['Panoramic', 1], ['Fisheye', 2], ['Orthographic', 3]]
+  <div class="proj-row">${[['Perspective', 0], ['Panoramic', 1], ['Fisheye', 2], ['Orthographic', 3]]
     .map(([lbl, m]) => `<button class="btn small ${c.mode === m ? 'pressed' : ''}" data-projmode="${m}">${lbl}</button>`).join('')}</div>
   ${range('Field of View', 'data-cam', 'fov', c.fov, 10, 120, 1, 0, '°')}
   ${range('Roll', 'data-cam', 'roll', c.roll, -180, 180, 1, 0, '°')}
-  <div class="hint">Drag the viewport to orbit. Shift-drag or right-drag to pan. Wheel zooms. Drag an object to move it (Alt-drag = vertical).</div>
+  <div class="section-title">Depth of Field</div>
+  ${range('Focus Distance', 'data-cam', 'dofFocus', c.dofFocus ?? 3.5, 0.4, 12, 0.05, 2)}
+  ${range('Aperture (0 = off)', 'data-cam', 'dofAperture', c.dofAperture ?? 0, 0, 1, 0.01, 2)}
+  <div class="hint">Perspective only. Blur is progressive: use Best quality / more samples for a smooth result; low sample counts look grainy.</div>
+  <div class="hint">Drag the viewport to orbit. Shift-drag or right-drag to pan. Wheel zooms. Click an object to select it, drag the selected object to move it (Alt-drag = vertical).</div>
   <div class="section-title">Document</div>
   <div class="row">
     <div class="field"><span>Width</span><input type="number" id="doc-w" min="64" max="4096" value="${d.width}" style="width:74px"></div>
@@ -1311,8 +1359,8 @@ function renderControl(body) {
     <option value="linear" ${a.ease !== 'smooth' ? 'selected' : ''}>Linear</option>
     <option value="smooth" ${a.ease === 'smooth' ? 'selected' : ''}>Smooth (ease in/out)</option>
   </select></div>
-  <div class="hint">Set the frame on the timeline, place the camera or object, then click Add Key. Space plays/pauses.</div>
-  <div class="hint">Camera keys: ${((a.tracks.camera || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none')}</div>
+  <div class="hint">Set the frame on the timeline, place the camera / object / sky / material, then click Add Key. Keys capture camera + sky (sun, clouds, haze, fog) + selected object transform and material (colour, diffusion, transparency, reflection). Space plays/pauses.</div>
+  <div class="hint">Camera keys: ${((a.tracks.camera || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none')} · Sky keys: ${((a.tracks.sky || []).map((k) => k.f).sort((x, y) => x - y).join(', ') || 'none')} · Material tracks: ${Object.keys(a.tracks.materials || {}).length}</div>
   <div class="section-title">Camera Views</div>
   <div class="row"><button class="btn small" id="cam-slot-save" ${(scene.cameraSlots || []).length >= MAX_CAMERA_SLOTS ? 'disabled' : ''}>Save Current View</button>
   <span class="hint">${(scene.cameraSlots || []).length}/${MAX_CAMERA_SLOTS} saved</span></div>
@@ -1361,7 +1409,7 @@ function renderControl(body) {
       const k = inp.dataset.cam, v = parseFloat(inp.value);
       scene.camera[k] = v;
       const out = inp.closest('label')?.querySelector('.val');
-      if (out) out.textContent = Math.round(v) + '°';
+      if (out) out.textContent = (k === 'fov' || k === 'roll') ? Math.round(v) + '°' : v.toFixed(2);
       changed();
     });
   });
@@ -1416,14 +1464,15 @@ function renderControl(body) {
    terrain editor
    ===================================================================== */
 function openTerrainEditor() {
-  const t = scene.objects.find((o) => o.type === OBJ.terrain);
+  const t = selectedTerrain();
   if (!t) { toast('Create a Terrain first'); return; }
   closeDialogs();
   pushUndo();
-  const size = scene.terrainMap.size;
+  const map = terrainOf(t);
+  const size = map.size;
   const original = {
-    data: Float32Array.from(scene.terrainMap.data),
-    size: scene.terrainMap.size,
+    data: Float32Array.from(map.data),
+    size: map.size,
     scale: [...t.scale], pos: [...t.pos],
   };
   let brushMode = 'raise', brushRadius = 8, brushFlow = 1, brushHard = 0, painting = false;
@@ -1485,10 +1534,10 @@ function openTerrainEditor() {
   cv.width = size; cv.height = size;
   const c2 = cv.getContext('2d');
   function repaint() {
-    const cur = scene.terrainMap.size;
+    const cur = map.size;
     if (cv.width !== cur) { cv.width = cur; cv.height = cur; }
     const img = c2.createImageData(cur, cur);
-    const d = scene.terrainMap.data;
+    const d = map.data;
     for (let i = 0; i < d.length; i++) {
       const v = Math.round(clamp01(d[i]) * 255);
       img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
@@ -1496,7 +1545,8 @@ function openTerrainEditor() {
     c2.putImageData(img, 0, 0);
   }
   function commit() {
-    scene.terrainMap.bytes = toBytes16(scene.terrainMap.data);
+    map.bytes = toBytes16(map.data);
+    syncLegacyTerrain();
     repaint();
     changed();
   }
@@ -1514,17 +1564,17 @@ function openTerrainEditor() {
   seedInp.oninput = () => { seed = parseInt(seedInp.value, 10); seedInp.parentElement.querySelector('.val').textContent = seed; };
   dlg.querySelector('#ter-generate').onclick = () => {
     const prev = preset !== 'mountains' ? preset : 'mountains';
-    scene.terrainMap.data = generateTerrain({ size: scene.terrainMap.size, preset: prev, seed, octaves });
+    map.data = generateTerrain({ size: map.size, preset: prev, seed, octaves });
     commit();
     toast('Terrain generated: ' + prev);
   };
   dlg.querySelectorAll('[data-filter]').forEach((b) => {
     b.onclick = () => {
-      const d = scene.terrainMap.data;
+      const d = map.data;
       const f = b.dataset.filter;
-      if (f === 'blur') blur(d, scene.terrainMap.size, scene.terrainMap.size, 2);
-      else if (f === 'sharpen') sharpen(d, scene.terrainMap.size, scene.terrainMap.size, 0.5);
-      else if (f === 'erode') { scene.terrainMap.data = erode(d, scene.terrainMap.size, scene.terrainMap.size, 0.7, 5); }
+      if (f === 'blur') blur(d, map.size, map.size, 2);
+      else if (f === 'sharpen') sharpen(d, map.size, map.size, 0.5);
+      else if (f === 'erode') { map.data = erode(d, map.size, map.size, 0.7, 5); }
       else if (f === 'invert') { invert(d); }
       else if (f === 'noise') addNoise(d, Math.floor(Math.random() * 999), 0.07);
       else if (f === 'terraces') quantize(d, 6);
@@ -1540,19 +1590,19 @@ function openTerrainEditor() {
   hard.oninput = () => { brushHard = parseFloat(hard.value); hard.parentElement.querySelector('.val').textContent = brushHard.toFixed(2); };
   dlg.querySelector('#ter-res-apply').onclick = () => {
     const n = parseInt(dlg.querySelector('#ter-res').value, 10);
-    if (n === scene.terrainMap.size) { toast('Already ' + n + ' × ' + n); return; }
-    scene.terrainMap.data = resizeHeightmap(scene.terrainMap.data, scene.terrainMap.size, n);
-    scene.terrainMap.size = n;
+    if (n === map.size) { toast('Already ' + n + ' × ' + n); return; }
+    map.data = resizeHeightmap(map.data, map.size, n);
+    map.size = n;
     cv.width = n; cv.height = n;
     commit();
     toast('Terrain resolution ' + n + ' × ' + n);
   };
   dlg.querySelector('#ter-export').onclick = () => {
-    const n = scene.terrainMap.size;
+    const n = map.size;
     const c = document.createElement('canvas'); c.width = n; c.height = n;
     const cx = c.getContext('2d');
     const img = cx.createImageData(n, n);
-    const d = scene.terrainMap.data;
+    const d = map.data;
     for (let i = 0; i < d.length; i++) {
       const v = Math.round(clamp01(d[i]) * 255);
       img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
@@ -1565,9 +1615,9 @@ function openTerrainEditor() {
     const r = cv.getBoundingClientRect();
     const fx = clamp((e.clientX - r.left) / r.width, 0, 0.9999);
     const fy = clamp((e.clientY - r.top) / r.height, 0, 0.9999);
-    const cur = scene.terrainMap.size;
+    const cur = map.size;
     const x = Math.floor(fx * cur), y = Math.floor(fy * cur);
-    applyBrush(scene.terrainMap.data, scene.terrainMap.size, scene.terrainMap.size, x, y, brushRadius, (brushMode === 'raise' ? 0.055 : -0.055) * brushFlow, brushHard);
+    applyBrush(map.data, map.size, map.size, x, y, brushRadius, (brushMode === 'raise' ? 0.055 : -0.055) * brushFlow, brushHard);
     commit();
   }
   cv.addEventListener('pointerdown', (e) => { cv.setPointerCapture(e.pointerId); painting = true; paint(e); });
@@ -1590,7 +1640,7 @@ function openTerrainEditor() {
     pickFile('image/*', (f) => {
       const img = new Image();
       img.onload = () => {
-        const cur = scene.terrainMap.size;
+        const cur = map.size;
         const tmp = document.createElement('canvas'); tmp.width = cur; tmp.height = cur;
         const tx = tmp.getContext('2d');
         tx.drawImage(img, 0, 0, cur, cur);
@@ -1599,7 +1649,7 @@ function openTerrainEditor() {
         for (let i = 0; i < arr.length; i++) {
           arr[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
         }
-        scene.terrainMap.data = normalize(arr);
+        map.data = normalize(arr);
         commit();
         toast('Picture imported as terrain');
       };
@@ -1608,9 +1658,10 @@ function openTerrainEditor() {
     });
   };
   const revert = () => {
-    scene.terrainMap.data = Float32Array.from(original.data);
-    scene.terrainMap.size = original.size;
-    scene.terrainMap.bytes = toBytes16(scene.terrainMap.data);
+    map.data = Float32Array.from(original.data);
+    map.size = original.size;
+    map.bytes = toBytes16(map.data);
+    syncLegacyTerrain();
     t.scale = [...original.scale];
     t.pos = [...original.pos];
     dlg.remove();
@@ -1662,6 +1713,9 @@ function loadSceneObject(loaded, label) {
   if (scene.truncatedObjects) {
     toast(`Loaded, but ${scene.truncatedObjects} object(s) over the ${MAX_OBJECTS} limit were dropped`);
     delete scene.truncatedObjects;
+  } else if (scene.droppedTerrains) {
+    toast(`Loaded, but ${scene.droppedTerrains} terrain(s) over the ${MAX_TERRAINS} limit were dropped`);
+    delete scene.droppedTerrains;
   } else toast(label || 'Scene loaded');
   buildTimeline();
   resizeViewport();
@@ -1696,7 +1750,7 @@ function newScene() {
 }
 function resetCamera() {
   pushUndo();
-  scene.camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 };
+  scene.camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0, dofFocus: 3.5, dofAperture: 0 };
   changed();
   toast('Camera reset');
 }
@@ -1831,42 +1885,56 @@ function openRenderDialog() {
 
 /* ---------------- animation ---------------- */
 function lerpTrack(keys, f) {
-  if (f <= keys[0].f) return keys[0];
-  if (f >= keys[keys.length - 1].f) return keys[keys.length - 1];
+  const sorted = keys.slice().sort((x, y) => x.f - y.f);
+  if (f <= sorted[0].f) return sorted[0];
+  if (f >= sorted[sorted.length - 1].f) return sorted[sorted.length - 1];
   let i = 0;
-  while (i < keys.length - 1 && keys[i + 1].f < f) i++;
-  const a = keys[i], b = keys[i + 1];
+  while (i < sorted.length - 1 && sorted[i + 1].f < f) i++;
+  const a = sorted[i], b = sorted[i + 1];
   let t = (f - a.f) / ((b.f - a.f) || 1);
   if (scene.anim.ease === 'smooth') t = t * t * (3 - 2 * t);
   const L = (x, y) => x + (y - x) * t;
   const out = { ...a };
-  if (typeof a.lon === 'number') {
-    out.lon = L(a.lon, b.lon); out.lat = L(a.lat, b.lat); out.dist = L(a.dist, b.dist);
-    out.fov = L(a.fov ?? 42, b.fov ?? 42);
-    out.target = [0, 1, 2].map((k) => L(a.target[k], b.target[k]));
-  }
-  if (a.pos) {
-    out.pos = [0, 1, 2].map((k) => L(a.pos[k], b.pos[k]));
-    out.rot = [0, 1, 2].map((k) => L(a.rot[k], b.rot[k]));
-    out.scale = [0, 1, 2].map((k) => L(a.scale[k], b.scale[k]));
+  for (const k of Object.keys(a)) {
+    if (k === 'f') continue;
+    if (typeof a[k] === 'number' && typeof b[k] === 'number') out[k] = L(a[k], b[k]);
+    else if (Array.isArray(a[k]) && Array.isArray(b[k])) {
+      out[k] = a[k].map((v, j) => L(v, b[k][j] ?? v));
+    }
   }
   return out;
 }
 function evalAnim(frame) {
   const a = scene.anim;
   if (!a || !a.tracks) return;
-  const cam = (a.tracks.camera || []).slice().sort((x, y) => x.f - y.f);
+  const cam = a.tracks.camera || [];
   if (cam.length) {
     const k = lerpTrack(cam, frame), c = scene.camera;
     c.lon = k.lon; c.lat = k.lat; c.dist = k.dist; c.fov = k.fov ?? c.fov; c.target = [...k.target];
   }
+  const skyKeys = a.tracks.sky || [];
+  if (skyKeys.length) {
+    const k = lerpTrack(skyKeys, frame), sky = scene.sky;
+    for (const f of ['sunAz', 'sunEl', 'cloudCover', 'hazeDensity', 'fogDensity']) {
+      if (typeof k[f] === 'number') sky[f] = k[f];
+    }
+  }
   const ot = a.tracks.objects || {};
   for (const id of Object.keys(ot)) {
     const o = scene.objects.find((x) => x.id === id);
-    const keys = ot[id].slice().sort((x, y) => x.f - y.f);
-    if (!o || !keys.length) continue;
-    const k = lerpTrack(keys, frame);
+    if (!o || !ot[id].length) continue;
+    const k = lerpTrack(ot[id], frame);
     o.pos = [...k.pos]; o.rot = [...k.rot]; o.scale = [...k.scale];
+  }
+  const mt = a.tracks.materials || {};
+  for (const id of Object.keys(mt)) {
+    const o = scene.objects.find((x) => x.id === id);
+    if (!o || !mt[id].length) continue;
+    const k = lerpTrack(mt[id], frame);
+    if (Array.isArray(k.color)) o.mat.color = [...k.color];
+    for (const f of ['diffuse', 'transparency', 'reflection']) {
+      if (typeof k[f] === 'number') o.mat[f] = k[f];
+    }
   }
 }
 function upsertKey(arr, k) {
@@ -1876,20 +1944,45 @@ function upsertKey(arr, k) {
 function addKey() {
   const a = scene.anim, f = Math.round(a.frame), c = scene.camera;
   a.tracks.camera = a.tracks.camera || [];
+  a.tracks.objects = a.tracks.objects || {};
+  a.tracks.sky = a.tracks.sky || [];
+  a.tracks.materials = a.tracks.materials || {};
   upsertKey(a.tracks.camera, { f, lon: c.lon, lat: c.lat, dist: c.dist, fov: c.fov, target: [...c.target] });
+  const sky = scene.sky;
+  upsertKey(a.tracks.sky, {
+    f, sunAz: sky.sunAz, sunEl: sky.sunEl, cloudCover: sky.cloudCover,
+    hazeDensity: sky.hazeDensity, fogDensity: sky.fogDensity ?? sky.hazeDensity,
+  });
   const sel = getSelected();
-  const keyable = sel && sel.type !== OBJ.light && sel.type !== OBJ.terrain && sel.type !== OBJ.water;
-  if (keyable) {
+  const parts = ['camera', 'sky'];
+  if (sel && sel.type !== OBJ.light && sel.type !== OBJ.terrain && sel.type !== OBJ.water) {
     a.tracks.objects[sel.id] = a.tracks.objects[sel.id] || [];
     upsertKey(a.tracks.objects[sel.id], { f, pos: [...sel.pos], rot: [...sel.rot], scale: [...sel.scale] });
+    parts.push(sel.name + ' transform');
   }
-  toast(`Key added at frame ${f}` + (keyable ? ` (camera + ${sel.name})` : ' (camera)'));
+  if (sel && sel.type !== OBJ.light) {
+    a.tracks.materials[sel.id] = a.tracks.materials[sel.id] || [];
+    upsertKey(a.tracks.materials[sel.id], {
+      f, color: [...sel.mat.color], diffuse: sel.mat.diffuse,
+      transparency: sel.mat.transparency, reflection: sel.mat.reflection,
+    });
+    parts.push(sel.name + ' material');
+  }
+  changed();
+  if (state.palette === 'control') renderPalette();
+  toast(`Key added at frame ${f} (${parts.join(' + ')})`);
 }
 function deleteKey() {
   const a = scene.anim, f = Math.round(a.frame);
   a.tracks.camera = (a.tracks.camera || []).filter((k) => k.f !== f);
+  a.tracks.sky = (a.tracks.sky || []).filter((k) => k.f !== f);
   const sel = getSelected();
   if (sel && a.tracks.objects[sel.id]) a.tracks.objects[sel.id] = a.tracks.objects[sel.id].filter((k) => k.f !== f);
+  if (sel && a.tracks.materials && a.tracks.materials[sel.id]) {
+    a.tracks.materials[sel.id] = a.tracks.materials[sel.id].filter((k) => k.f !== f);
+  }
+  changed();
+  if (state.palette === 'control') renderPalette();
   toast(`Key deleted at frame ${f}`);
 }
 let playTs = 0;
@@ -2101,7 +2194,7 @@ function openShortcuts() {
       <div><b>Esc</b> — Cycle display: Bitmap → Wireframe → Wireframe over Bitmap (also in Render menu / Control palette; Render always returns to Bitmap)</div>
       <div><b>Delete</b> — Delete selected object</div>
       <div><b>Drag</b> — Orbit camera · <b>Shift/right-drag</b> — Pan · <b>Wheel</b> — Zoom</div>
-      <div><b>Drag object</b> — Move on ground plane · <b>Alt-drag</b> — Move vertically</div>
+      <div><b>Drag selected object</b> — Move on ground plane · <b>Alt-drag any object</b> — Move vertically · Dragging an unselected object orbits (click selects it)</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2114,6 +2207,7 @@ function openAbout() {
       <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
       <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension <b>.br3.json</b>; binary .br3 files from the 1997 software cannot be opened or saved.</div>
       <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
+      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=3). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2256,7 +2350,7 @@ function buildTimeline() {
     state.maxSamples = previewTarget();
     changed();
     updateTimelineUI();
-    if (state.palette === 'edit') renderPalette();
+    if (['edit', 'sky', 'materials', 'control'].includes(state.palette)) renderPalette();
   };
   tl.querySelector('#tl-addkey').onclick = addKey;
   tl.querySelector('#tl-delkey').onclick = deleteKey;
@@ -2286,9 +2380,13 @@ overlay.addEventListener('pointerdown', (e) => {
   const pos = eventPos(e);
   const hit = pickObject(pos.x, pos.y);
   if (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-    // Terrain and water fill the frame: dragging them orbits the camera
-    // (a plain click still selects them). Other objects drag to move.
-    if (hit && hit.type !== OBJ.terrain && hit.type !== OBJ.water) {
+    // Dragging orbits unless it starts on the SELECTED object (or Alt is
+    // held): a drag starting on an unselected object selects it and
+    // orbits, so the generous pick area no longer hijacks orbiting
+    // (batch-2 QA). Terrain/water always orbit; click selects them.
+    const moveHit = hit && hit.type !== OBJ.terrain && hit.type !== OBJ.water
+      && (state.selected === hit.id || e.altKey);
+    if (moveHit) {
       if (state.selected !== hit.id) select(hit.id);
       const b = cameraBasis(scene.camera);
       const ray = rayFromScreen(pos.x, pos.y);
@@ -2352,7 +2450,7 @@ overlay.addEventListener('pointermove', (e) => {
   }
   if (drag.mode === 'obj') {
     const pos = eventPos(e);
-    if (Math.hypot(pos.x - drag.px, pos.y - drag.py) > 2) drag.moved = true;
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 6) drag.moved = true;
     if (!drag.moved) return;
     if (!drag.pushed) {
       state.undo.push(drag.before);
@@ -2506,6 +2604,8 @@ async function boot() {
     if (scene.truncatedObjects) delete scene.truncatedObjects;
     setTimeout(() => toast(location.hash.startsWith('#s=') ? 'Shared scene loaded' : 'Autosaved scene restored'), 400);
   }
+  const bl = $('build-label') || document.querySelector('.menu-right');
+  if (bl) bl.textContent = '1997 · WebGL 2 · ' + BUILD_LABEL;
   buildMenus();
   buildTabs();
   buildTimeline();
@@ -2584,12 +2684,13 @@ async function boot() {
       };
       dlg.querySelector('#drop-height').onclick = () => {
         dlg.remove();
-        const t = scene.objects.find((o) => o.type === OBJ.terrain);
+        const t = selectedTerrain();
         if (!t) { toast('Create a Terrain first, then drop an image to use as its heightmap'); return; }
         const img = new Image();
         img.onload = () => {
           pushUndo();
-          const n = scene.terrainMap.size;
+          const map = terrainOf(t);
+          const n = map.size;
           const tmp = document.createElement('canvas'); tmp.width = n; tmp.height = n;
           const tx = tmp.getContext('2d');
           tx.drawImage(img, 0, 0, n, n);
@@ -2598,10 +2699,11 @@ async function boot() {
           for (let i = 0; i < arr.length; i++) {
             arr[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
           }
-          scene.terrainMap.data = normalize(arr);
-          scene.terrainMap.bytes = toBytes16(scene.terrainMap.data);
+          map.data = normalize(arr);
+          map.bytes = toBytes16(map.data);
+          syncLegacyTerrain();
           changed();
-          toast('Image dropped as terrain heightmap');
+          toast('Image dropped as heightmap for ' + t.name);
         };
         img.onerror = () => toast('Could not read that image');
         img.src = URL.createObjectURL(f);
@@ -2625,5 +2727,5 @@ boot();
 // expose for debugging / tests in browser console
 window.bryce = {
   get scene() { return scene; }, set scene(v) { scene = v; },
-  state, renderer, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, changed, loadDemo, surpriseMe,
+  state, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, changed, loadDemo, surpriseMe,
 };

@@ -4,22 +4,26 @@ A browser recreation of MetaCreations Bryce 3D (1997): terrains, sky, materials 
 
 Live: https://bryce.ucalyptus.me
 
+> **Scene files:** scenes save/load as **`.br3.json`** (JSON). Binary `.br3` files from the 1997 software cannot be opened or saved.
+
 ## What works
 
-- **Create**: sphere, cube, cylinder, cone, torus, pyramid, plane, disc, rock, tree, light, terrain, water.
-- **Edit**: object list, position / rotation / scale, rename, duplicate, delete, drop to ground, boolean union / subtract / intersect.
-- **Terrain Editor**: six generators (mountains, island, canyon, dunes, hills, plateau), octaves, seed, paintbrush, blur, sharpen, erode, invert, noise, terraces, image import as heightmap.
-- **Sky & Fog**: 12 preset skies, sun azimuth / elevation / size / brightness, moon, cloud cover, haze, stars, and sky colors.
-- **Materials**: 14 presets, live diffuse / ambient / specular / metallic / reflection / transparency / IOR / bump / emissive controls, altitude colors for terrains.
-- **Camera**: perspective, panoramic (equirectangular), fisheye, orthographic, field of view, roll, orbit / pan / zoom.
-- **Display**: raytraced bitmap preview, wireframe, wireframe over bitmap, ground grid, object wireframes, selection box, navigator.
-- **Render**: progressive raytracing with soft shadows, one reflection bounce, transparency, height fog, point lights; Render to Disk at any size; PNG download.
-- **Animation**: timeline with keyframes for camera and selected object transforms, playback, WebM recording.
-- **Files**: save / load `.br3.json`, document size, undo, save image.
+- **Demo scenes**: Island, Chrome Torus Ocean, Fractal Island Sunset, Alien Canyon, Mars Dunes, Psychedelic Plateau — plus 🎲 Surprise Me (re-seeded composition). In the Create palette and File menu.
+- **Create**: sphere, cube, cylinder, cone, torus, pyramid, plane, disc, rock, tree, light, terrain, water. Renderer limits are enforced with warnings: **32 objects / 4 point lights** max.
+- **Edit**: object list, position / rotation / scale, rename, duplicate, delete, drop to ground, boolean union / subtract / intersect, visible + casts-shadow toggles, snap-to-grid, arrow-key nudge, F to frame. Undo/redo (50 steps) covers structural edits, slider/color gestures, and camera drags.
+- **Terrain Editor**: six generators (mountains, island, canyon, dunes, hills, plateau), octaves, seed, paintbrush with flow + hardness, blur, sharpen, erode, invert, noise, terraces, image import as heightmap, heightmap PNG export, **resolution choice (64–256)** and **16-bit heights** (no 8-bit banding; legacy 8-bit scene files still load).
+- **Sky & Fog**: 12 preset skies (varied sun azimuths), sun/moon azimuth + elevation + size + brightness + colors, Aim Sun into View, cloud cover + drift, separate haze (sky) and fog (distance), stars, sky colors, sky export/import as JSON.
+- **Materials**: 19 presets (16 in the library grid + Terrain/Water/Light), live diffuse / ambient / specular / metallic / reflection / transparency / IOR / bump / emissive controls, copy/paste material, altitude colors for terrains. Glass refracts the scene behind it and casts a translucent shadow.
+- **Camera**: perspective, panoramic (equirectangular), fisheye, orthographic — picking and wireframe overlay match the projection in every mode. FOV, roll, orbit / pan / zoom, pinch zoom + two-finger pan on touch. Dragging terrain/water orbits; dragging other objects moves them.
+- **Display**: raytraced bitmap preview (Fast/Normal/Sharp resolution switch), wireframe, wireframe over bitmap, ground grid, object wireframes, selection box, navigator, exposure control.
+- **Render**: progressive raytracing with soft shadows (sun, moon, and point lights), **two reflection bounces**, real refraction through transparent objects, height fog; Render honours the Quality setting; Render to Disk at any size as PNG/JPEG/WebP.
+- **Animation**: timeline with keyframes for camera and selected object transforms, linear or smooth easing, playback (Space), WebM recording.
+- **Files**: save / load `.br3.json`, **autosave** in the browser (restored on reload), **share links** (scene gzipped into the URL hash), drag-and-drop scenes or heightmap images, unsaved-changes warning before replacing a scene, document size, save image.
+- **Mobile**: portrait layout with bottom palette, touch orbit/pinch/pan.
 
 ## Not included
 
-This is an independent recreation. It contains no code or assets from the original product, and it does not read binary `.br3` files. Missing from the 1997 feature set: true refraction through scene geometry, picture objects, lattices, metaballs, Boolean group hierarchies, depth of field, motion paths, and `.br3` compatibility.
+This is an independent recreation. It contains no code or assets from the original product, and it does not read binary `.br3` files. Missing from the 1997 feature set: picture objects, lattices, metaballs, Boolean group hierarchies, depth of field, motion paths, multiple terrains, texture/image maps, and `.br3` compatibility.
 
 ## Run
 
@@ -28,16 +32,17 @@ python3 -m http.server 8899
 # open http://127.0.0.1:8899/
 ```
 
-Needs a browser with WebGL 2. On software rasterizers the preview drops to low resolution automatically.
+Needs a browser with WebGL 2. On software rasterizers the preview drops to low resolution automatically (Display → Preview can override).
 
 ## Test
 
 ```bash
-node --test tests/
+npm test
+# or: node --test tests/scene.test.mjs tests/batch1.test.mjs
 ```
 
 ## Controls
 
-- Drag: orbit camera. Shift-drag or right-drag: pan. Wheel: zoom.
+- Drag: orbit camera (terrain/water don't block orbiting). Shift-drag or right-drag: pan. Wheel / pinch: zoom. Two-finger drag: pan.
 - Drag object: move on ground plane. Alt-drag: vertical.
-- Ctrl+1…5: switch palettes. Ctrl+R: render. Ctrl+E: terrain editor. Ctrl+Z: undo. Ctrl+S: save. Ctrl+D: duplicate. Esc: cycle display modes. Delete: delete selected.
+- Ctrl+1…5: switch palettes. Ctrl+R: render. Ctrl+E: terrain editor. Ctrl+Z / Ctrl+Shift+Z: undo / redo. Ctrl+S: save scene. Ctrl+O: open scene. Ctrl+D: duplicate. Space: play/pause. F: frame selected. Arrow keys: nudge selected (Shift = up/down). Esc: cycle display modes. Delete: delete selected. ?: shortcuts dialog.

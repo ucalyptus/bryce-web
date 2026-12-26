@@ -134,7 +134,7 @@ body {
   font: 9px Tahoma, Verdana, sans-serif; color: #111;
 }
 .tile:hover { background: linear-gradient(#faf8f1, #d0ccc0); }
-.tile:active, .tile.active { border-color: #555 #fff #fff #555; background: #b3af a6; background: #b3afa6; }
+.tile:active, .tile.active { border-color: #555 #fff #fff #555; background: #b3afa6; }
 .tile .ic { font-size: 15px; line-height: 1; color: #3d3a34; }
 .tile.sky { height: 40px; padding: 0; overflow: hidden; position: relative; }
 .tile.sky canvas { width: 100%; height: 100%; display: block; }
@@ -212,4 +212,43 @@ label.slider .val { width: 36px; text-align: right; background: #dbd8cf; border:
 @media (max-height: 720px) {
   .tered-canvas-wrap canvas { width: 200px; height: 200px; }
   .tered-right { width: 150px; }
+}
+
+.objrow.hidden-obj { opacity: .45; font-style: italic; }
+.tile.demo { height: 52px; }
+.tile.demo span:last-child { line-height: 1.15; padding: 0 2px; }
+#drop-hint {
+  position: fixed; inset: 12px; z-index: 300; pointer-events: none;
+  display: flex; align-items: center; justify-content: center; text-align: center;
+  border: 3px dashed #e9a23a; background: rgba(20,20,24,.72); color: #fff;
+  font: bold 15px Tahoma, Verdana, sans-serif; padding: 20px;
+}
+#drop-hint[hidden] { display: none; }
+button:disabled { opacity: .45; cursor: default; }
+
+/* ---------- phones / narrow portrait ---------- */
+@media (max-width: 700px) {
+  #menubar { gap: 6px; padding: 0 4px; }
+  .brand { font-size: 11px; }
+  .menu { padding: 2px 5px; }
+  .menu-right { display: none; }
+  #work { flex-direction: column; padding: 2px; gap: 2px; }
+  #rail {
+    width: auto; flex-direction: row; order: 3; padding: 0;
+    justify-content: space-between;
+  }
+  .rail-btn { flex: 1; height: 40px; }
+  #stage { order: 1; min-height: 0; }
+  #palette { width: auto; order: 2; height: 34dvh; flex: none; }
+  #tabs { overflow-x: auto; scrollbar-width: none; }
+  #tabs::-webkit-scrollbar { display: none; }
+  .tab { padding: 5px 8px; font-size: 11px; white-space: nowrap; }
+  #nav { transform: scale(.72); transform-origin: bottom right; }
+  #statusbar { font-size: 9px; }
+  #timeline { font-size: 10px; }
+  .tered { flex-direction: column; }
+  .tered-tools, .tered-right { width: 100%; }
+  .tered-canvas-wrap canvas { width: min(78vw, 300px); height: min(78vw, 300px); }
+  .tile { height: 50px; }
+  input[type=range] { height: 22px; }
 }

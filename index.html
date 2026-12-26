@@ -3,7 +3,8 @@
 <head>
 <meta charset="utf-8">
 <title>Bryce 3D — Web (1997)</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2b2b30">
 <meta name="description" content="A browser recreation of MetaCreations Bryce 3D (1997): terrains, sky, materials and a raytracer, rendered with WebGL 2.">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -15,7 +16,7 @@
     <div class="menu-right">1997 · WebGL 2</div>
   </div>
   <div id="work">
-    <div id="rail"></div>
+    <div id="rail" role="tablist" aria-label="Palettes"></div>
     <div id="palette">
       <div id="palette-head"><span id="palette-title">Create</span><span class="triangle">▾</span></div>
       <div id="palette-body"></div>
@@ -24,7 +25,7 @@
       <div id="tabs"></div>
       <div id="viewport">
         <div id="viewbox">
-          <canvas id="gl"></canvas>
+          <canvas id="gl" aria-label="Bryce 3D viewport. Drag to orbit, pinch or scroll to zoom."></canvas>
           <canvas id="overlay"></canvas>
           <div id="nav"><canvas id="navcanvas" width="96" height="72"></canvas></div>
           <div id="render-badge" hidden>Rendering…</div>
@@ -36,8 +37,9 @@
   </div>
 </div>
 <div id="modal-layer"></div>
-<div id="toast" hidden></div>
-<input type="file" id="file-open" accept=".json,.br3.json,.br3" hidden>
+<div id="toast" hidden role="status"></div>
+<div id="drop-hint" hidden>Drop a .br3.json scene, or an image to use as the terrain heightmap</div>
+<input type="file" id="file-open" accept=".json,.br3.json,application/json" hidden>
 <input type="file" id="file-image" accept="image/*" hidden>
 <script type="module" src="js/app.js"></script>
 </body>

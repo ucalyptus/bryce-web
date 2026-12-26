@@ -34,6 +34,15 @@ export function orbitDegreesPerPixel(viewportWidthPx) {
 }
 export function clampLat(lat) { return Math.max(-55, Math.min(85, lat)); }
 
+/* Glossy reflections (batch 4): material roughness 0 = mirror, 1 = fully
+   blurred. The shader jitters each reflection ray inside a cone of this
+   half-angle (radians); progressive samples converge to the blur, so
+   higher Quality = smoother gloss (same contract as DOF). */
+export function glossCone(roughness) {
+  const r = Math.max(0, Math.min(1, Number(roughness) || 0));
+  return r * r * 0.45; // quadratic: small roughness stays near-mirror
+}
+
 /* JS mirror of the shader's texture UV mapping (unit local space), so the
    mapping modes are unit-testable without a GPU. ln = local normal. */
 export function textureUV(mode, lp, ln = [0, 1, 0], scale = 1) {
@@ -103,6 +112,7 @@ uniform vec4 uObjMat2[MAXOBJ]; // reflection, transparency, ior, bump
 uniform vec3 uObjEmis[MAXOBJ];
 uniform int uObjFlags[MAXOBJ]; // bit0: casts shadow
 uniform vec4 uObjTex[MAXOBJ]; // layer (-1 none), mode, repeat scale, mix
+uniform float uObjRough[MAXOBJ]; // glossy reflection roughness 0..1 (batch 4)
 uniform sampler2DArray uTexArray;
 
 uniform vec3 uLightPos[MAXLIGHT];
@@ -462,7 +472,22 @@ vec4 sampleObjectTexture(int obj, vec3 lp, vec3 ln, float lod){
   return textureLod(uTexArray, vec3(uv*sc, tx.x), lod);
 }
 
-vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 emis){
+// Reflection ray jittered inside a roughness cone (batch 4). Per-pixel +
+// per-sample + per-bounce hash, so progressive accumulation converges to
+// a glossy blur; roughness 0 returns the exact mirror ray.
+vec3 glossyReflect(vec3 rd, vec3 n, float rough, float seed){
+  vec3 r = reflect(rd, n);
+  float cone = rough*rough*0.45;
+  if(cone < 0.0005) return r;
+  vec3 t = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+  vec3 b = cross(n, t);
+  float ang = hash12(gl_FragCoord.xy + vec2(float(uSample)*13.7 + seed*7.1, seed*3.3)) * 6.2831853;
+  float rad = sqrt(hash12(gl_FragCoord.yx + vec2(seed*5.9, float(uSample)*9.2))) * cone;
+  vec3 d = normalize(r + (t*cos(ang) + b*sin(ang)) * tan(rad));
+  return dot(d, n) > 0.02 ? d : r;
+}
+
+vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 emis, float rough){
   float diff = m1.x, amb = m1.y, spec = m1.z, metal = m1.w;
   vec3 col = emis;
   float ndl = max(dot(n, uSunDir), 0.0);
@@ -470,7 +495,7 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
     float sh = shadowRay(p + n*0.012, uSunDir, 14.0);
     col += albedo * uSunColor * ndl * sh * diff * (1.0 - metal*0.45);
     vec3 hv = normalize(uSunDir - rd);
-    col += uSunColor * pow(max(dot(n, hv), 0.0), mix(10.0, 220.0, spec)) * spec * sh * (0.25 + metal);
+    col += uSunColor * pow(max(dot(n, hv), 0.0), mix(10.0, 220.0, spec) * mix(1.0, 0.06, rough)) * spec * sh * (0.25 + metal);
   }
   float ndm = max(dot(n, uMoonDir), 0.0);
   if(ndm > 0.0 && uMoonSize > 0.0001){
@@ -487,7 +512,7 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
       float shl = shadowRay(p + n*0.012, L, dl);
       col += albedo * uLightCol[i] * nl * att * diff * shl;
       vec3 hv = normalize(L - rd);
-      col += uLightCol[i] * pow(max(dot(n, hv), 0.0), 70.0) * spec * att * shl;
+      col += uLightCol[i] * pow(max(dot(n, hv), 0.0), 70.0 * mix(1.0, 0.06, rough)) * spec * att * shl;
     }
   }
   vec3 skyAmb = skyColor(vec3(0.0, 1.0, 0.0));
@@ -530,7 +555,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
       float krw = clamp(fres*0.85 + 0.15*uObjMat2[obj].x, 0.0, 1.0);
       accum += throughput * wc * (1.0 - krw);
       if(bounce < 3){
-        rd = reflect(rd, n);
+        rd = glossyReflect(rd, n, uObjRough[obj], float(bounce) + 11.0);
         ro = p + vec3(0.0, 0.02, 0.0);
         throughput *= krw;
         continue;
@@ -572,7 +597,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
         n = normalize(n - g*bump*0.4);
       }
     }
-    vec3 direct = lightSurface(p, n, rd, albedo, m1, m2, emis);
+    vec3 direct = lightSurface(p, n, rd, albedo, m1, m2, emis, uObjRough[obj]);
     float trans = max(m2.y, 1.0 - texAlpha);
     if(texAlpha < 0.999 && m2.y < 0.02 && bounce < 3){
       // alpha cutout (picture object / leaf texture): composite over
@@ -616,7 +641,7 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     accum += throughput * direct;
     float kr = clamp(m2.x + pow(1.0 - clamp(dot(-rd, n), 0.0, 1.0), 5.0)*0.25*(0.4 + m1.w), 0.0, 1.0);
     if(bounce < 3 && kr > 0.01){
-      vec3 rdNew = reflect(rd, n);
+      vec3 rdNew = glossyReflect(rd, n, uObjRough[obj], float(bounce));
       ro = p + n*0.015;
       rd = rdNew;
       throughput *= kr * mix(vec3(1.0), albedo, m1.w);
@@ -1041,6 +1066,7 @@ export class BryceRenderer {
     const col = new Float32Array(MAXOBJ * 3), emis = new Float32Array(MAXOBJ * 3);
     const m1 = new Float32Array(MAXOBJ * 4), m2 = new Float32Array(MAXOBJ * 4);
     const otex = new Float32Array(MAXOBJ * 4);
+    const rough = new Float32Array(MAXOBJ);
     const texIndex = new Map((scene.textures || []).slice(0, MAX_TEXTURES).map((t, i) => [t.id, i]));
     const lpos = new Float32Array(MAXLIGHT * 3), lcol = new Float32Array(MAXLIGHT * 3);
     const terLayer = new Int32Array(MAXOBJ).fill(-1);
@@ -1065,6 +1091,7 @@ export class BryceRenderer {
       const layer = mat.texId && texIndex.has(mat.texId) ? texIndex.get(mat.texId) : -1;
       const mode = o.type === OBJ.picture ? TEX_MODE_ID.picture : (TEX_MODE_ID[mat.texMode] ?? 1);
       otex.set([layer, mode, mat.texScale ?? 1, mat.texMix ?? 1], i * 4);
+      rough[i] = Math.max(0, Math.min(1, Number(mat.roughness) || 0));
       if (o.type === OBJ.terrain && terCount < MAX_TERRAINS) terLayer[i] = terCount++;
       if (o.type === OBJ.water) waterIdx = i;
       if (o.type === OBJ.light && nl < MAXLIGHT) {
@@ -1088,6 +1115,7 @@ export class BryceRenderer {
     gl.uniform4fv(u.uObjMat2, m2);
     gl.uniform3fv(u.uObjEmis, emis);
     gl.uniform4fv(u.uObjTex, otex);
+    gl.uniform1fv(u.uObjRough, rough);
     gl.uniform3fv(u.uLightPos, lpos);
     gl.uniform3fv(u.uLightCol, lcol);
     gl.uniform1iv(u.uObjTerLayer, terLayer);

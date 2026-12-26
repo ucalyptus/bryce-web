@@ -334,3 +334,36 @@ select, input[type=text], input[type=number] { max-width: 100%; }
   #palette { height: min(30dvh, 220px); }
   #rail, .rail-btn { height: 42px; }
 }
+
+/* ---------- batch 4: mobile unification, toast, a11y, key chips ---------- */
+#toast { pointer-events: none; max-width: min(92vw, 520px); text-align: center; }
+#palette-body {
+  -webkit-overflow-scrolling: touch; /* momentum scroll on iOS */
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+.menu { font: inherit; font-weight: bold; background: none; border: 1px solid transparent; color: #111; }
+button:focus-visible, input:focus-visible, select:focus-visible,
+canvas:focus-visible, .objrow:focus-visible, .swatch:focus-visible {
+  outline: 2px solid #1c4fd6; outline-offset: 1px;
+}
+.key-row { align-items: center; }
+.key-chip { display: inline-flex; gap: 1px; }
+.rail-render { background: linear-gradient(#f0d9a8, #c99b4a); }
+@media (max-width: 700px) {
+  /* One nav on phones: bottom icon rail (incl. Render). The duplicated
+     top tab strip clipped Render to "Re" in iPhone QA — hide it. */
+  #tabs { display: none; }
+  /* Toast under the menu bar, never over palette tiles. */
+  #toast {
+    top: calc(48px + env(safe-area-inset-top, 0px)); bottom: auto;
+    padding: 4px 10px; font-size: 11px;
+  }
+  /* Bigger touch targets: menu items + timeline play. */
+  #menubar { height: 44px; }
+  .menu { padding: 12px 7px; min-height: 44px; }
+  .menu-drop { top: 44px; }
+  #tl-play { min-width: 48px; min-height: 44px; font-size: 15px; }
+  #timeline .btn { min-height: 44px; }
+  .key-chip .btn { min-height: 40px; min-width: 40px; }
+}

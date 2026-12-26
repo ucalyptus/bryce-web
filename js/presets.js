@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=3';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=4';
 
 export function hex(h) {
   const s = h.replace('#', '');
@@ -40,7 +40,7 @@ export const KIND_INFO = {
 const MBASE = {
   diffuse: 0.85, ambient: 0.25, specular: 0.2, metallic: 0, reflection: 0.05,
   transparency: 0, ior: 1.5, bump: 0, emissive: [0, 0, 0], emissiveIntensity: 0,
-  lightIntensity: 1.4, color: hex('#bfbfbf'),
+  lightIntensity: 1.4, color: hex('#bfbfbf'), roughness: 0, // glossy reflection blur (batch 4); 0 = mirror
   texId: null, texMode: 'box', texScale: 1, texMix: 1,
 };
 
@@ -51,11 +51,11 @@ export const MATERIAL_PRESETS = {
   'Plastic Red': { ...MBASE, color: hex('#c0392b'), specular: 0.55, reflection: 0.06 },
   'Plastic Blue': { ...MBASE, color: hex('#2f6fb5'), specular: 0.55, reflection: 0.06 },
   'Plastic Orange': { ...MBASE, color: hex('#d98032'), specular: 0.5, reflection: 0.05 },
-  'Metal': { ...MBASE, color: hex('#9aa0a6'), diffuse: 0.55, ambient: 0.12, specular: 0.65, metallic: 0.85, reflection: 0.35 },
-  'Chrome': { ...MBASE, color: hex('#d8dde4'), diffuse: 0.35, ambient: 0.1, specular: 0.85, metallic: 1, reflection: 0.85 },
-  'Gold': { ...MBASE, color: hex('#e8b33a'), diffuse: 0.45, ambient: 0.14, specular: 0.75, metallic: 1, reflection: 0.6 },
-  'Glass': { ...MBASE, color: hex('#cfe6ee'), diffuse: 0.3, ambient: 0.1, specular: 0.8, reflection: 0.3, transparency: 0.82, ior: 1.5 },
-  'Water': { ...MBASE, color: hex('#16414f'), diffuse: 0.5, ambient: 0.2, specular: 0.6, reflection: 0.6, transparency: 0.3, ior: 1.33, bump: 0.1 },
+  'Metal': { ...MBASE, color: hex('#9aa0a6'), diffuse: 0.55, ambient: 0.12, specular: 0.65, metallic: 0.85, reflection: 0.35, roughness: 0.28 },
+  'Chrome': { ...MBASE, color: hex('#d8dde4'), diffuse: 0.35, ambient: 0.1, specular: 0.85, metallic: 1, reflection: 0.85, roughness: 0.04 },
+  'Gold': { ...MBASE, color: hex('#e8b33a'), diffuse: 0.45, ambient: 0.14, specular: 0.75, metallic: 1, reflection: 0.6, roughness: 0.16 },
+  'Glass': { ...MBASE, color: hex('#cfe6ee'), diffuse: 0.3, ambient: 0.1, specular: 0.8, reflection: 0.3, transparency: 0.82, ior: 1.5, roughness: 0.03 },
+  'Water': { ...MBASE, color: hex('#16414f'), diffuse: 0.5, ambient: 0.2, specular: 0.6, reflection: 0.6, transparency: 0.3, ior: 1.33, bump: 0.1, roughness: 0.08 },
   'Rock': { ...MBASE, color: hex('#7d7568'), diffuse: 0.88, ambient: 0.26, specular: 0.08, bump: 0.55 },
   'Grass': { ...MBASE, color: hex('#4a7a2e'), diffuse: 0.9, ambient: 0.3, specular: 0.05, bump: 0.25 },
   'Wood': { ...MBASE, color: hex('#7a4a28'), diffuse: 0.85, ambient: 0.22, specular: 0.1, bump: 0.4 },

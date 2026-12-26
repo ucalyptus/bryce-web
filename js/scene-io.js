@@ -1,9 +1,9 @@
 // Scene serialization, validation, and share-link encoding. Pure, no DOM.
-import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=3';
+import { generateTerrain, toBytes16, fromBytes16, fromBytes } from './terrain.js?v=4';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, materialFromPreset, skyFromPreset, hex,
   TEX_MODES, makeGradient, gradientColorAt,
-} from './presets.js?v=3';
+} from './presets.js?v=4';
 
 export const MAX_OBJECTS = 32; // renderer uniform-array limit
 export const MAX_LIGHTS = 4;
@@ -86,7 +86,7 @@ function sanitizeMaterial(raw) {
   );
   const baseColor = [...base.color];
   const m = Object.assign(base, raw && typeof raw === 'object' ? raw : {});
-  for (const k of ['diffuse', 'ambient', 'specular', 'metallic', 'reflection', 'transparency', 'bump']) {
+  for (const k of ['diffuse', 'ambient', 'specular', 'metallic', 'reflection', 'transparency', 'bump', 'roughness']) {
     m[k] = clamp(num(m[k], base[k]), 0, 1);
   }
   m.ior = clamp(num(m.ior, 1.5), 1, 2.5);
@@ -335,7 +335,10 @@ export function sanitizeScene(o) {
     lon: [-720, 720], lat: [-85, 88], dist: [0.5, 40], fov: [10, 120],
     sunAz: [-720, 720], sunEl: [-30, 90], cloudCover: [0, 1],
     hazeDensity: [0, 1], fogDensity: [0, 1],
-    diffuse: [0, 1], transparency: [0, 1], reflection: [0, 1],
+    sunSize: [0.1, 8], sunIntensity: [0, 8], cloudSpeed: [0, 1], stars: [0, 1],
+    moonAz: [-720, 720], moonEl: [-10, 90], moonSize: [0.1, 6], moonIntensity: [0, 6],
+    diffuse: [0, 1], transparency: [0, 1], reflection: [0, 1], roughness: [0, 1],
+    lightIntensity: [0, 6],
   };
   const cleanKeys = (arr, fields) => (Array.isArray(arr) ? arr : [])
     .filter((k) => k && Number.isFinite(+k.f))
@@ -343,7 +346,14 @@ export function sanitizeScene(o) {
     .map((k) => {
       const out = { f: clamp(Math.round(+k.f), 0, 100000) };
       for (const f of fields) {
-        if (f === 'color') out[f] = color3(k[f], [0.75, 0.75, 0.75]);
+        // Optional fields stay absent when the source key lacks them, so
+        // legacy (batch<=3) sky keys without colours don't gain fake ones
+        // and evalAnim leaves the live sky colours alone for them.
+        if (f === 'name') { if (typeof k[f] === 'string' && k[f]) out[f] = k[f].slice(0, 40); }
+        else if (f === 'moonOn') { if (typeof k[f] === 'boolean') out[f] = k[f]; }
+        else if (['color', 'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor'].includes(f)) {
+          if (Array.isArray(k[f])) out[f] = color3(k[f], [0.75, 0.75, 0.75]);
+        }
         else if (f === 'target' || f === 'pos' || f === 'rot' || f === 'scale') {
           out[f] = vec3(k[f], f === 'scale' ? [1, 1, 1] : [0, 0, 0])
             .map((v) => clamp(v, f === 'scale' ? 0.02 : -30, f === 'scale' ? 6 : 30));
@@ -365,7 +375,10 @@ export function sanitizeScene(o) {
     tracks: {
       camera: cleanKeys(tracks.camera, ['lon', 'lat', 'dist', 'fov', 'target']),
       objects: {},
-      sky: cleanKeys(tracks.sky, ['sunAz', 'sunEl', 'cloudCover', 'hazeDensity', 'fogDensity']),
+      sky: cleanKeys(tracks.sky, ['name', 'moonOn', 'sunAz', 'sunEl', 'sunSize', 'sunIntensity',
+        'cloudCover', 'cloudSpeed', 'hazeDensity', 'fogDensity', 'stars',
+        'moonAz', 'moonEl', 'moonSize', 'moonIntensity',
+        'zenith', 'horizon', 'ground', 'hazeColor', 'sunColor', 'cloudColor', 'moonColor']),
       materials: {},
     },
   };
@@ -381,7 +394,7 @@ export function sanitizeScene(o) {
     for (const [id, keys] of Object.entries(tracks.materials)) {
       if (scene.objects.some((ob) => ob.id === id)) {
         scene.anim.tracks.materials[id] =
-          cleanKeys(keys, ['color', 'diffuse', 'transparency', 'reflection']);
+          cleanKeys(keys, ['color', 'diffuse', 'transparency', 'reflection', 'roughness', 'lightIntensity']);
       }
     }
   }

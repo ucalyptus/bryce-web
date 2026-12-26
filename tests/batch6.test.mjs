@@ -1,4 +1,4 @@
-// Batch 6: true GPU timing, camera-only dirty + in-app confirm,
+// Batch 7: true GPU timing, camera-only dirty + in-app confirm,
 // water depth/foam, upper cloud layer.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,17 +12,17 @@ import { makeDefaultScene, skyFromPreset, MATERIAL_PRESETS } from '../js/presets
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 6 label + ?v=6 assets everywhere', () => {
+test('version bump: Batch 7 label + ?v=7 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=6/);
-  assert.match(html, /js\/app\.js\?v=6/);
-  assert.match(html, /Batch 6/);
+  assert.match(html, /style\.css\?v=7/);
+  assert.match(html, /js\/app\.js\?v=7/);
+  assert.match(html, /Batch 7/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js', 'js/gl-renderer.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=6'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=7'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 6'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 7'/);
 });
 
 /* Fake WebGL2 timer-query surface. */
@@ -113,8 +113,8 @@ test('meter labels timing source + fps estimate; phone 30fps target', () => {
 test('app wiring: gpu harvest, sync fallback cadence, no submit timing', () => {
   const app = read('js/app.js');
   assert.match(app, /pollPassTimes\(\)/);
-  assert.match(app, /notePassTime\(perf, ms, 'gpu'\)/);
-  assert.match(app, /notePassTime\(perf, syncMs, 'sync'\)/);
+  assert.match(app, /notePassTime\(perf, ms, 'gpu', \{ interacting \}\)/);
+  assert.match(app, /notePassTime\(perf, syncMs, 'sync', \{ interacting: isInteracting\(perf\) \}\)/);
   assert.match(app, /perf\.passes < 4 \|\| syncSampleCounter % 60 === 0/);
   assert.doesNotMatch(app, /notePassTime\(perf, performance\.now\(\) - p0\)/);
   assert.match(app, /perf\.targetMs = 33\.3/);
@@ -192,9 +192,9 @@ test('shader: water depth/foam + cloud layer, uniforms uploaded', () => {
   assert.match(r, /float waterDepthAt\(vec2 xz, float waterY\)/);
   assert.match(r, /1\.0 - exp\(-path \* uWaterParams\.x/); // absorption
   assert.match(r, /uWaterParams\.y > 0\.001/); // foam gate
-  assert.match(r, /uQualityTier == 0 \? 0\.75/); // interaction foam cheaper
+  assert.match(r, /uQualityTier == 0\n\s*\? noise2\(p\.xz\*9\.0/); // interaction foam: single-octave (batch 7)
   assert.match(r, /uCloudLayer2 > 0\.001/);
-  assert.match(r, /uQualityTier == 0 \? noise2\(cuv2\*1\.7\) : fbm2\(cuv2\)/);
+  assert.match(r, /uQualityTier == 0 \? noise2\(cuv2\*1\.3\) : fbm2\(cuv2\)/); // batch-7 scale
   assert.match(r, /gl\.uniform2f\(u\.uWaterParams/);
   assert.match(r, /gl\.uniform1f\(u\.uCloudLayer2/);
   // every declared trace uniform is in the upload list (batch-5 lesson)

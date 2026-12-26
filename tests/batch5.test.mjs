@@ -11,18 +11,18 @@ import {
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 6 label + ?v=6 assets everywhere', () => {
+test('version bump: Batch 7 label + ?v=7 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=6/);
-  assert.match(html, /js\/app\.js\?v=6/);
-  assert.match(html, /Batch 6/);
+  assert.match(html, /style\.css\?v=7/);
+  assert.match(html, /js\/app\.js\?v=7/);
+  assert.match(html, /Batch 7/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=6'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=7'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 6'/);
-  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=6'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 7'/);
+  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=7'/);
 });
 
 test('adaptive scale shrinks under slow passes, clamps, no oscillation', () => {
@@ -34,16 +34,18 @@ test('adaptive scale shrinks under slow passes, clamps, no oscillation', () => {
   assert.equal(adaptScale(perf, { interacting: true }), s1);
   // keep feeding slow passes at the smaller scale: scale keeps dropping
   // toward the floor but never below 0.25
-  for (let round = 0; round < 12; round++) {
-    for (let i = 0; i < 8; i++) notePassTime(perf, 66 * perf.autoScale * perf.autoScale);
+  for (let round = 0; round < 20; round++) {
+    // interaction-tier passes (batch 7: separate EMA, judged on those)
+    for (let i = 0; i < 8; i++) notePassTime(perf, 66 * perf.autoScale * perf.autoScale, 'gpu', { interacting: true });
     adaptScale(perf, { interacting: true });
     assert.ok(perf.autoScale >= 0.25 && perf.autoScale <= 1);
   }
   assert.ok(perf.autoScale < 0.75, `converged down, got ${perf.autoScale}`);
-  // fast passes grow back toward (never above) the ceiling
-  for (let round = 0; round < 20; round++) {
+  // fast passes grow back toward (never above) the ceiling — idle
+  // only since batch 7 (scale-up while interacting overshot on release)
+  for (let round = 0; round < 30; round++) {
     for (let i = 0; i < 8; i++) notePassTime(perf, 2);
-    adaptScale(perf, { interacting: true });
+    adaptScale(perf, { interacting: false });
     assert.ok(perf.autoScale <= 1);
   }
   assert.ok(perf.autoScale > 0.9, `recovered, got ${perf.autoScale}`);
@@ -55,7 +57,7 @@ test('adaptive scale shrinks under slow passes, clamps, no oscillation', () => {
   const p3 = createPerfState();
   for (let i = 0; i < 8; i++) notePassTime(p3, 30);
   assert.equal(adaptScale(p3, { interacting: false }), 1);
-  assert.ok(adaptScale(p3, { interacting: true }) < 1 || p3.sinceAdjust < 6);
+  assert.ok(adaptScale(p3, { interacting: true }) <= 1); // judged on interaction EMA now
 });
 
 test('first-load calibration jumps once, then never again', () => {

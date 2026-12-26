@@ -1,0 +1,1857 @@
+import {
+  generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
+  applyBrush, sampleBilinear, toBytes, fromBytes, clamp01, TERRAIN_PRESETS,
+} from './terrain.js';
+import {
+  OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
+  skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, hex, rgbToHex, rgbCss,
+} from './presets.js';
+import { BryceRenderer, cameraBasis, projectPoint, objectPoint, haltonJitter } from './gl-renderer.js';
+
+const $ = (id) => document.getElementById(id);
+const NOLOOP = new URLSearchParams(location.search).has('norender');
+const NOGL = new URLSearchParams(location.search).has('nogl');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+let scene = makeDefaultScene();
+const state = {
+  selected: null,
+  palette: 'create',
+  displayMode: 'bitmap',
+  createInView: false,
+  maxSamples: 32,
+  quality: 24,
+  busy: false,
+  job: null,
+  undo: [],
+};
+
+const canvas = $('gl');
+const overlay = $('overlay');
+let renderer = null;
+let isSoftware = false;
+try {
+  if (NOGL) throw new Error('skipped with ?nogl');
+  renderer = new BryceRenderer(canvas);
+  // software rasterizers (SwiftShader, llvmpipe) need a much smaller preview
+  const gl = renderer.gl;
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const rname = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+  isSoftware = /swiftshader|llvmpipe|softpipe|software|basic render/i.test(rname);
+  state.maxSamples = isSoftware ? 2 : 32;
+} catch (err) {
+  console.error(err);
+  const body = $('palette-body');
+  if (body) {
+    body.innerHTML = `<div class="hint" style="color:#900"><b>WebGL 2 failed to start.</b><br>${esc(err.message)}</div>`;
+  }
+}
+
+/* =====================================================================
+   small helpers
+   ===================================================================== */
+function getSelected() { return scene.objects.find((o) => o.id === state.selected) || null; }
+function toast(msg) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { t.hidden = true; }, 2200);
+}
+function download(name, blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
+}
+function b64(bytes) {
+  let s = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  return btoa(s);
+}
+function unb64(str) {
+  const bin = atob(str);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function range(label, attr, name, value, min, max, step, dec = 2, suffix = '') {
+  return `<label class="slider">${label}<span class="srow"><input type="range" ${attr}="${name}" min="${min}" max="${max}" step="${step}" value="${value}"><span class="val">${Number(value).toFixed(dec)}${suffix}</span></span></label>`;
+}
+function colorRow(label, attr, name, rgb) {
+  return `<div class="color-row"><span>${label}</span><input type="color" ${attr}="${name}" value="${rgbToHex(rgb)}"></div>`;
+}
+function restOffset(o) {
+  switch (o.kind) {
+    case 'tree': return o.scale[1] * 0.95;
+    case 'rock': return o.scale[1] * 0.8;
+    case 'plane': return 0.04;
+    case 'disc': return 0.05;
+    case 'light': return 1.0;
+    default: return o.scale[1];
+  }
+}
+function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+
+/* =====================================================================
+   undo
+   ===================================================================== */
+function pushUndo() {
+  try {
+    state.undo.push(structuredClone(scene));
+    if (state.undo.length > 20) state.undo.shift();
+  } catch (e) { /* ignore */ }
+}
+function undo() {
+  if (!state.undo.length) { toast('Nothing to undo'); return; }
+  scene = state.undo.pop();
+  scene.anim.playing = false;
+  if (!scene.objects.some((o) => o.id === state.selected)) state.selected = null;
+  buildTimeline();
+  renderPalette();
+  changed();
+  toast('Undo');
+}
+
+/* =====================================================================
+   render loop / changed state
+   ===================================================================== */
+let rafId = 0, sampleIdx = 0, resetFlag = true;
+
+function touch() {
+  resetFlag = true;
+  if (NOLOOP) { updateStatus(); return; }
+  if (!rafId && !state.busy) rafId = requestAnimationFrame(loop);
+  updateStatus();
+}
+function changed() {
+  if (!scene.anim.playing) state.maxSamples = isSoftware ? 2 : 32;
+  touch();
+}
+function renderToViewport() {
+  state.maxSamples = 128;
+  resetFlag = true;
+  sampleIdx = 0;
+  if (!rafId && !state.busy) rafId = requestAnimationFrame(loop);
+  toast('Rendering — click Render again to restart');
+}
+function loop() {
+  rafId = 0;
+  if (state.busy) return;
+  if (resetFlag) { resetFlag = false; sampleIdx = 0; }
+  if (state.displayMode === 'wireframe') {
+    if (renderer) drawOverlay(); else drawOverlay();
+    updateStatus();
+    return;
+  }
+  if (!renderer) return;
+  const maxS = isSoftware ? 2 : Math.max(1, state.maxSamples);
+  if (sampleIdx < maxS) {
+    try {
+      renderer.previewSample(scene, sampleIdx, sampleIdx === 0 ? [0, 0] : haltonJitter(sampleIdx));
+    } catch (err) {
+      console.error(err);
+      return;
+    }
+    sampleIdx++;
+    drawOverlay();
+    updateStatus();
+    if (sampleIdx < maxS) rafId = requestAnimationFrame(loop);
+  } else {
+    drawOverlay();
+    updateStatus();
+  }
+}
+
+function updateStatus() {
+  const left = $('status-text'), right = $('status-right'), badge = $('render-badge');
+  if (!left) return;
+  const sel = getSelected();
+  const suffix = sel ? ` · ${sel.name} (${KIND_BY_TYPE[sel.type] || ''})` : '';
+  const rendering = state.displayMode !== 'wireframe' && state.maxSamples > 32 && sampleIdx < state.maxSamples;
+  left.textContent = `${scene.objects.length} object${scene.objects.length === 1 ? '' : 's'}${suffix} · ${state.displayMode === 'bitmap' ? 'Bitmap' : state.displayMode === 'wireframe' ? 'Wireframe' : 'Wireframe/Bitmap'}`;
+  const c = scene.camera;
+  right.textContent = `lon ${c.lon.toFixed(0)}° lat ${c.lat.toFixed(0)}° dist ${c.dist.toFixed(2)} · ${sampleIdx} spp`;
+  if (rendering) { badge.hidden = false; badge.textContent = `Rendering ${sampleIdx}/${state.maxSamples}`; }
+  else badge.hidden = true;
+}
+
+/* =====================================================================
+   viewport sizing
+   ===================================================================== */
+function resizeViewport() {
+  const vp = $('viewport'), box = $('viewbox');
+  if (!vp || !box) return;
+  const ar = scene.doc.width / scene.doc.height;
+  const availW = Math.max(120, vp.clientWidth - 16);
+  const availH = Math.max(90, vp.clientHeight - 16);
+  let w = availW, h = w / ar;
+  if (h > availH) { h = availH; w = h * ar; }
+  box.style.width = Math.max(80, Math.floor(w)) + 'px';
+  box.style.height = Math.max(60, Math.floor(h)) + 'px';
+  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  // keep the preview cheap; the raytracer runs per pixel
+  const factor = isSoftware ? 0.28 : Math.min(1, 700 / Math.max(1, w));
+  const pw = Math.max(120, Math.round(w * dpr * factor));
+  const ph = Math.max(90, Math.round(h * dpr * factor));
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw; canvas.height = ph;
+    overlay.width = pw; overlay.height = ph;
+  }
+  resetFlag = true;
+}
+
+/* =====================================================================
+   overlay: grid, wireframes, selection, navigator
+   ===================================================================== */
+function eventPos(e) {
+  const r = overlay.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * overlay.width / Math.max(1, r.width),
+    y: (e.clientY - r.top) * overlay.height / Math.max(1, r.height),
+  };
+}
+function rayFromScreen(px, py) {
+  const W = overlay.width, H = overlay.height;
+  const b = cameraBasis(scene.camera);
+  const aspect = W / H;
+  const nx = (px / W) * 2 - 1;
+  const ny = 1 - (py / H) * 2;
+  const rd = [
+    b.fwd[0] + b.right[0] * nx * aspect * b.tanFov + b.up[0] * ny * b.tanFov,
+    b.fwd[1] + b.right[1] * nx * aspect * b.tanFov + b.up[1] * ny * b.tanFov,
+    b.fwd[2] + b.right[2] * nx * aspect * b.tanFov + b.up[2] * ny * b.tanFov,
+  ];
+  const l = Math.hypot(rd[0], rd[1], rd[2]) || 1;
+  return { ro: b.eye, rd: [rd[0] / l, rd[1] / l, rd[2] / l] };
+}
+function rayPlane(ray, y) {
+  if (Math.abs(ray.rd[1]) < 1e-5) return null;
+  const t = (y - ray.ro[1]) / ray.rd[1];
+  if (t <= 0) return null;
+  return [ray.ro[0] + ray.rd[0] * t, y, ray.ro[2] + ray.rd[2] * t];
+}
+function raySphere(ro, rd, c, r) {
+  const oc = sub3(ro, c);
+  const b = dot3(oc, rd);
+  const c2 = dot3(oc, oc) - r * r;
+  const h = b * b - c2;
+  if (h < 0) return null;
+  const sq = Math.sqrt(h);
+  const t = -b - sq;
+  return t > 0.02 ? t : null;
+}
+function pickRadius(o) {
+  switch (o.kind) {
+    case 'box': case 'plane': return 1.75 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'cylinder': case 'cone': return 1.45 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'torus': return 1.1 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'pyramid': case 'tree': case 'rock': return 1.25 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+    case 'disc': return 1.1 * Math.max(o.scale[0], o.scale[2]);
+    case 'light': return 0.35;
+    default: return 1.15 * Math.max(o.scale[0], o.scale[1], o.scale[2]);
+  }
+}
+function pickObject(px, py) {
+  const ray = rayFromScreen(px, py);
+  let best = null, bestT = 1e9;
+  for (const o of scene.objects) {
+    let t = null;
+    if (o.type === OBJ.light) {
+      t = raySphere(ray.ro, ray.rd, o.pos, 0.4);
+    } else if (o.type === OBJ.water) {
+      if (Math.abs(ray.rd[1]) > 1e-4) {
+        const tt = (o.pos[1] - ray.ro[1]) / ray.rd[1];
+        if (tt > 0.02) t = tt;
+      }
+    } else if (o.type === OBJ.terrain) {
+      // test a few planes through the terrain's height range
+      for (const frac of [0.0, 0.25, 0.5, 0.75, 1.0]) {
+        if (Math.abs(ray.rd[1]) < 1e-4) continue;
+        const y = o.pos[1] + frac * o.scale[1];
+        const tt = (y - ray.ro[1]) / ray.rd[1];
+        if (tt <= 0.02) continue;
+        const p = [ray.ro[0] + ray.rd[0] * tt, y, ray.ro[2] + ray.rd[2] * tt];
+        const dx = (p[0] - o.pos[0]) / o.scale[0], dz = (p[2] - o.pos[2]) / o.scale[2];
+        if (Math.abs(dx) <= 1 && Math.abs(dz) <= 1) {
+          const h = terrainHeightAt(scene, p[0], p[2]);
+          if (Math.abs(p[1] - h) < 0.14 * o.scale[1]) { t = tt; break; }
+        }
+      }
+    } else {
+      t = raySphere(ray.ro, ray.rd, o.pos, pickRadius(o));
+    }
+    if (t !== null && t < bestT) { bestT = t; best = o; }
+  }
+  return best;
+}
+
+function circlePts(r, y, plane = 'xz', n = 28) {
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    if (plane === 'xz') pts.push([Math.cos(a) * r, y, Math.sin(a) * r]);
+    else if (plane === 'xy') pts.push([Math.cos(a) * r, y + Math.sin(a) * r, 0]);
+    else pts.push([0, y + Math.sin(a) * r, Math.cos(a) * r]);
+  }
+  return pts;
+}
+function wirePolylines(o) {
+  const P = [];
+  const k = o.kind;
+  if (k === 'sphere' || k === 'rock') {
+    P.push(circlePts(1, 0, 'xz'), circlePts(1, 0, 'xy'), circlePts(1, 0, 'yz'));
+  } else if (k === 'box' || k === 'plane') {
+    const ey = k === 'plane' ? 0.02 : 1;
+    const c = [[-1, -ey, -1], [1, -ey, -1], [1, -ey, 1], [-1, -ey, 1], [-1, ey, -1], [1, ey, -1], [1, ey, 1], [-1, ey, 1]];
+    for (const [a, b] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) P.push([c[a], c[b]]);
+  } else if (k === 'cylinder') {
+    P.push(circlePts(1, -1, 'xz'), circlePts(1, 1, 'xz'));
+    for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) P.push([[Math.cos(a), -1, Math.sin(a)], [Math.cos(a), 1, Math.sin(a)]]);
+  } else if (k === 'cone') {
+    P.push(circlePts(1, -1, 'xz'));
+    for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) P.push([[Math.cos(a), -1, Math.sin(a)], [0, 1, 0]]);
+  } else if (k === 'torus') {
+    P.push(circlePts(1.07, 0, 'xz'), circlePts(0.37, 0, 'xz'));
+    for (let j = 0; j < 8; j++) {
+      const a = (j / 8) * Math.PI * 2, pts = [];
+      for (let i = 0; i <= 16; i++) {
+        const t = (i / 16) * Math.PI * 2, rr = 0.72 + 0.35 * Math.cos(t);
+        pts.push([rr * Math.cos(a), 0.35 * Math.sin(t), rr * Math.sin(a)]);
+      }
+      P.push(pts);
+    }
+  } else if (k === 'pyramid') {
+    const base = [[-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]], apex = [0, 1, 0];
+    for (let i = 0; i < 4; i++) { P.push([base[i], base[(i + 1) % 4]]); P.push([base[i], apex]); }
+  } else if (k === 'tree') {
+    for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) P.push([[Math.cos(a) * 0.12, -1, Math.sin(a) * 0.12], [Math.cos(a) * 0.12, -0.1, Math.sin(a) * 0.12]]);
+    for (const [by, br, ay] of [[-0.4, 0.62, 0.64], [0.13, 0.42, 0.97]]) {
+      P.push(circlePts(br, by, 'xz'));
+      for (const a of [0, Math.PI / 2, Math.PI, Math.PI * 1.5]) P.push([[Math.cos(a) * br, by, Math.sin(a) * br], [0, ay, 0]]);
+    }
+  } else if (k === 'disc') {
+    P.push(circlePts(1, 0, 'xz'));
+  } else if (k === 'terrain') {
+    const n = 16, map = scene.terrainMap;
+    for (let j = 0; j <= n; j++) {
+      const row = [];
+      for (let i = 0; i <= n; i++) {
+        const u = i / n, v = j / n;
+        row.push([u * 2 - 1, sampleBilinear(map.data, map.size, map.size, u, v), v * 2 - 1]);
+      }
+      P.push(row);
+    }
+    for (let i = 0; i <= n; i++) {
+      const col = [];
+      for (let j = 0; j <= n; j++) {
+        const u = i / n, v = j / n;
+        col.push([u * 2 - 1, sampleBilinear(map.data, map.size, map.size, u, v), v * 2 - 1]);
+      }
+      P.push(col);
+    }
+  } else if (k === 'water') {
+    const e = 2.2;
+    P.push([[-e, 0, -e], [e, 0, -e], [e, 0, e], [-e, 0, e], [-e, 0, -e]]);
+  } else if (k === 'light') {
+    P.push(circlePts(0.35, 0, 'xz'), circlePts(0.35, 0, 'xy'));
+    P.push([[-0.55, 0, 0], [0.55, 0, 0]], [[0, -0.55, 0], [0, 0.55, 0]], [[0, 0, -0.55], [0, 0, 0.55]]);
+  }
+  return P;
+}
+function bboxOf(o) {
+  switch (o.kind) {
+    case 'terrain': return [[-1, 0, -1], [1, 1, 1]];
+    case 'water': return [[-2.2, -0.05, -2.2], [2.2, 0.05, 2.2]];
+    case 'plane': return [[-1, -0.04, -1], [1, 0.04, 1]];
+    case 'disc': return [[-1, -0.06, -1], [1, 0.06, 1]];
+    case 'torus': return [[-1.07, -0.37, -1.07], [1.07, 0.37, 1.07]];
+    case 'light': return [[-0.35, -0.35, -0.35], [0.35, 0.35, 0.35]];
+    default: return [[-1, -1, -1], [1, 1, 1]];
+  }
+}
+function drawGroundGrid(ctx, proj, W, H, sc, alpha) {
+  ctx.save();
+  ctx.strokeStyle = `rgba(70,70,74,${alpha})`;
+  ctx.lineWidth = Math.max(0.6, 0.8 * sc);
+  ctx.beginPath();
+  const R = 6, step = 0.5;
+  for (let i = -R; i <= R; i += step) {
+    for (const [a, b] of [[[i, 0, -R], [i, 0, R]], [[-R, 0, i], [R, 0, i]]]) {
+      const p1 = proj(a), p2 = proj(b);
+      if (p1.w > 0.05 && p2.w > 0.05) { ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); }
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+function drawSelectionBox(ctx, o, proj, sc) {
+  const [mn, mx] = bboxOf(o);
+  const corners = [];
+  for (let i = 0; i < 8; i++) {
+    const p = [i & 1 ? mx[0] : mn[0], i & 2 ? mx[1] : mn[1], i & 4 ? mx[2] : mn[2]];
+    corners.push(proj(objectPoint(o, p)));
+  }
+  const edges = [[0, 1], [1, 3], [3, 2], [2, 0], [4, 5], [5, 7], [7, 6], [6, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
+  const draw = (color, width) => {
+    ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+    for (const [a, b] of edges) {
+      const p = corners[a], q = corners[b];
+      if (p.w > 0.05 && q.w > 0.05) { ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); }
+    }
+    ctx.stroke();
+  };
+  ctx.save();
+  draw(state.displayMode === 'bitmap' ? 'rgba(255,255,255,.85)' : 'rgba(10,10,12,.8)', 2.2 * sc);
+  draw('#141416', 1 * sc);
+  for (const p of corners) {
+    if (p.w <= 0.05) continue;
+    const s = 3 * sc;
+    ctx.fillStyle = state.displayMode === 'bitmap' ? '#fff' : '#fff';
+    ctx.strokeStyle = '#111'; ctx.lineWidth = 1 * sc;
+    ctx.fillRect(p.x - s, p.y - s, s * 2, s * 2);
+    ctx.strokeRect(p.x - s, p.y - s, s * 2, s * 2);
+  }
+  ctx.restore();
+}
+function drawOverlay() {
+  if (!overlay) return;
+  const ctx = overlay.getContext('2d');
+  const W = overlay.width, H = overlay.height;
+  if (!W || !H) return;
+  const sc = W / 640;
+  ctx.clearRect(0, 0, W, H);
+  const mode = state.displayMode;
+  if (mode === 'wireframe') { ctx.fillStyle = '#e8e6de'; ctx.fillRect(0, 0, W, H); }
+  const b = cameraBasis(scene.camera);
+  const aspect = W / H;
+  const proj = (p) => projectPoint(b, p, W, H, aspect);
+  if (mode !== 'bitmap') {
+    drawGroundGrid(ctx, proj, W, H, sc, mode === 'wireframe' ? 0.9 : 0.45);
+    ctx.save();
+    ctx.lineWidth = 1 * sc;
+    for (const o of scene.objects) {
+      ctx.strokeStyle = mode === 'wireframe' ? 'rgba(32,32,36,.85)' : 'rgba(30,30,34,.55)';
+      ctx.beginPath();
+      for (const line of wirePolylines(o)) {
+        let started = false;
+        for (const lp of line) {
+          const q = proj(objectPoint(o, lp));
+          if (q.w > 0.05) {
+            if (!started) { ctx.moveTo(q.x, q.y); started = true; } else ctx.lineTo(q.x, q.y);
+          } else started = false;
+        }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  const sel = getSelected();
+  if (sel) drawSelectionBox(ctx, sel, proj, sc);
+  drawNavigator();
+}
+function drawNavigator() {
+  const nc = $('navcanvas');
+  if (!nc) return;
+  const ctx = nc.getContext('2d');
+  const W = nc.width, H = nc.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#cfcbc0'; ctx.fillRect(0, 0, W, H);
+  const R = 2.6;
+  const toX = (x) => W / 2 + (x / R) * (W / 2 - 6);
+  const toY = (z) => H / 2 + (z / R) * (H / 2 - 6);
+  // terrain extent
+  const ter = scene.objects.find((o) => o.type === OBJ.terrain);
+  if (ter) {
+    ctx.fillStyle = '#9a9475';
+    ctx.fillRect(toX(ter.pos[0] - ter.scale[0]), toY(ter.pos[2] - ter.scale[2]), (ter.scale[0] * 2 / R) * (W / 2 - 6), (ter.scale[2] * 2 / R) * (H / 2 - 6));
+  }
+  const water = scene.objects.find((o) => o.type === OBJ.water);
+  if (water) { ctx.fillStyle = 'rgba(80,130,160,.35)'; ctx.fillRect(4, 4, W - 8, H - 8); }
+  for (const o of scene.objects) {
+    if (o === ter || o === water) continue;
+    const x = toX(o.pos[0]), y = toY(o.pos[2]);
+    ctx.fillStyle = o.id === state.selected ? '#111' : (o.type === OBJ.light ? '#d9a52c' : '#6e3a1e');
+    ctx.beginPath(); ctx.arc(x, y, o.id === state.selected ? 3 : 2, 0, Math.PI * 2); ctx.fill();
+  }
+  // camera
+  const b = cameraBasis(scene.camera);
+  const cx = toX(b.eye[0]), cy = toY(b.eye[2]);
+  const ang = Math.atan2(b.fwd[2], b.fwd[0]);
+  ctx.strokeStyle = '#1c1c1c'; ctx.fillStyle = 'rgba(30,30,30,.2)';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(ang - 0.5) * 26, cy + Math.sin(ang - 0.5) * 18);
+  ctx.lineTo(cx + Math.cos(ang + 0.5) * 26, cy + Math.sin(ang + 0.5) * 18);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = '#c93f1c'; ctx.beginPath(); ctx.arc(cx, cy, 2.5, 0, Math.PI * 2); ctx.fill();
+}
+function setDisplayMode(mode) {
+  state.displayMode = mode;
+  canvas.classList.toggle('hidden', mode === 'wireframe');
+  changed();
+  drawOverlay();
+  renderPalette();
+}
+
+/* =====================================================================
+   selection & object actions
+   ===================================================================== */
+function select(id) {
+  state.selected = id && scene.objects.some((o) => o.id === id) ? id : null;
+  if (state.palette === 'edit' || state.palette === 'materials') renderPalette();
+  drawOverlay();
+  updateStatus();
+}
+function addObject(kind) {
+  pushUndo();
+  if (kind === 'terrain') {
+    const t = scene.objects.find((o) => o.type === OBJ.terrain);
+    if (t) { select(t.id); toast('Scene already has a terrain'); return; }
+    const o = makeObject(scene, 'terrain', { name: 'Terrain' });
+    o.pos = [0, 0, 0];
+    scene.objects.push(o); select(o.id); changed(); renderPalette(); return;
+  }
+  if (kind === 'water') {
+    const w = scene.objects.find((o) => o.type === OBJ.water);
+    if (w) { select(w.id); toast('Scene already has water'); return; }
+    const o = makeObject(scene, 'water', { name: 'Water' });
+    const g = terrainHeightAt(scene, 0, 0);
+    o.pos = [0, g ? Math.min(0.12, g * 0.5) : 0.06, 0];
+    scene.objects.push(o); select(o.id); changed(); renderPalette(); return;
+  }
+  const o = makeObject(scene, kind);
+  let x = 0, z = 0;
+  if (state.createInView) {
+    const b = cameraBasis(scene.camera);
+    x = scene.camera.target[0] + b.fwd[0] * 1.5;
+    z = scene.camera.target[2] + b.fwd[2] * 1.5;
+  }
+  if (kind === 'light') { const g = terrainHeightAt(scene, x, z); o.pos = [x + 0.8, g + 1.2, z + 0.6]; }
+  else o.pos = [x, terrainHeightAt(scene, x, z) + restOffset(o), z];
+  let n = 0;
+  while (n < 14 && scene.objects.some((p) => p.type === o.type && Math.hypot(p.pos[0] - o.pos[0], p.pos[2] - o.pos[2]) < 0.28)) {
+    n++;
+    const a = n * 1.7;
+    o.pos[0] = x + Math.cos(a) * 0.35;
+    o.pos[2] = z + Math.sin(a) * 0.35;
+    o.pos[1] = terrainHeightAt(scene, o.pos[0], o.pos[2]) + restOffset(o);
+  }
+  scene.objects.push(o);
+  select(o.id);
+  changed();
+  renderPalette();
+}
+function duplicateSelected() {
+  const s = getSelected();
+  if (!s) { toast('Select an object first'); return; }
+  pushUndo();
+  const c = structuredClone(s);
+  c.id = s.id + '_c' + Math.floor(Math.random() * 9999);
+  c.name = s.name + ' copy';
+  c.pos[0] += 0.3; c.pos[2] += 0.12;
+  scene.objects.push(c);
+  select(c.id);
+  changed();
+  renderPalette();
+}
+function deleteSelected() {
+  const s = getSelected();
+  if (!s) return;
+  pushUndo();
+  scene.objects = scene.objects.filter((o) => o.id !== s.id);
+  delete scene.anim.tracks.objects[s.id];
+  state.selected = null;
+  changed();
+  renderPalette();
+  buildTimeline();
+}
+function dropSelected() {
+  const s = getSelected();
+  if (!s) return;
+  if (s.type === OBJ.terrain || s.type === OBJ.water) { toast('This object is already in place'); return; }
+  pushUndo();
+  s.pos[1] = terrainHeightAt(scene, s.pos[0], s.pos[2]) + restOffset(s);
+  changed();
+  renderPalette();
+}
+function setShaderOp(op) {
+  const s = getSelected();
+  if (!s) return;
+  if (s.type >= OBJ.light) return;
+  pushUndo();
+  s.op = op;
+  changed();
+  renderPalette();
+}
+
+/* =====================================================================
+   palettes
+   ===================================================================== */
+const PALETTE_TITLES = { create: 'Create', edit: 'Edit', sky: 'Sky & Fog', materials: 'Materials', control: 'Control' };
+
+function renderPalette() {
+  const body = $('palette-body');
+  if (!body) return;
+  $('palette-title').textContent = PALETTE_TITLES[state.palette] || 'Create';
+  document.querySelectorAll('#tabs .tab[data-pal]').forEach((b) => b.classList.toggle('active', b.dataset.pal === state.palette));
+  document.querySelectorAll('.rail-btn').forEach((b) => b.classList.toggle('active', b.dataset.pal === state.palette));
+  if (state.palette === 'create') renderCreate(body);
+  else if (state.palette === 'edit') renderEdit(body);
+  else if (state.palette === 'sky') renderSky(body);
+  else if (state.palette === 'materials') renderMaterials(body);
+  else renderControl(body);
+}
+
+function renderCreate(body) {
+  body.innerHTML = `<div class="grid3">${Object.entries(KIND_INFO).map(([k, v]) =>
+    `<button class="tile" data-kind="${k}" title="${v.label}"><span class="ic">${v.icon}</span><span>${v.label}</span></button>`).join('')}</div>
+    <div class="hint">Click a tool to place an object in the scene.</div>
+    <label class="row"><input type="checkbox" id="pref-view" ${state.createInView ? 'checked' : ''}><span>Create objects within view</span></label>
+    <div class="hint">Unchecked: new objects go to the world center. Terrain and water are single-use: click again to select the existing one.</div>`;
+  body.querySelectorAll('[data-kind]').forEach((b) => { b.onclick = () => addObject(b.dataset.kind); });
+  body.querySelector('#pref-view').onchange = (e) => { state.createInView = e.target.checked; };
+}
+
+function renderEdit(body) {
+  const sel = getSelected();
+  let html = `<div class="section-title">Objects</div><div class="objlist">`;
+  if (!scene.objects.length) html += `<div class="hint">The scene is empty.</div>`;
+  for (const o of scene.objects) {
+    html += `<div class="objrow ${sel && o.id === sel.id ? 'sel' : ''}" data-select="${esc(o.id)}"><span class="ic">${KIND_INFO[o.kind]?.icon || '◆'}</span><span>${esc(o.name)}</span></div>`;
+  }
+  html += `</div>`;
+  if (sel) {
+    const t = sel;
+    const simple = t.type >= OBJ.light;
+    html += `<div class="section-title">Attributes</div>
+    <div class="field"><span>Name</span><input type="text" id="ed-name" value="${esc(t.name)}"></div>
+    <div class="hint">${esc(KIND_BY_TYPE[t.type] || t.kind)} · ${esc(t.id)}</div>`;
+    for (const [label, key, min, max, step, dec] of [
+      ['Position X', 'pos.0', -4, 4, 0.01, 2], ['Position Y', 'pos.1', -2, 3, 0.01, 2], ['Position Z', 'pos.2', -4, 4, 0.01, 2],
+      ['Rotate X', 'rot.0', -180, 180, 1, 0], ['Rotate Y', 'rot.1', -180, 180, 1, 0], ['Rotate Z', 'rot.2', -180, 180, 1, 0],
+      ['Scale X', 'scale.0', 0.02, 3, 0.01, 2], ['Scale Y', 'scale.1', 0.02, 3, 0.01, 2], ['Scale Z', 'scale.2', 0.02, 3, 0.01, 2],
+    ]) {
+      const v = getPath(t, key);
+      html += range(label, 'data-field', key, v, min, max, step, dec);
+    }
+    if (!simple) {
+      html += `<div class="row"><span style="width:56px">Boolean</span><select id="ed-op">
+        <option value="0" ${t.op === 0 ? 'selected' : ''}>Union / Normal</option>
+        <option value="1" ${t.op === 1 ? 'selected' : ''}>Subtract</option>
+        <option value="2" ${t.op === 2 ? 'selected' : ''}>Intersect</option></select></div>`;
+    }
+    html += `<div class="row">
+      <button class="btn small" id="ed-dup">Duplicate</button>
+      <button class="btn small" id="ed-del">Delete</button>
+      <button class="btn small" id="ed-drop">Drop to Ground</button>
+    </div>`;
+    if (t.type === OBJ.terrain) html += `<button class="btn" id="ed-terrain">Edit Terrain (Ctrl+E)</button>`;
+  } else {
+    html += `<div class="hint">Select an object in the viewport or from the list.</div>`;
+  }
+  body.innerHTML = html;
+
+  body.querySelectorAll('[data-select]').forEach((row) => { row.onclick = () => { select(row.dataset.select); }; });
+  if (sel) {
+    const t = sel;
+    const nameInp = body.querySelector('#ed-name');
+    if (nameInp) nameInp.onchange = (e) => { pushUndo(); t.name = e.target.value || 'Object'; touch(); };
+    body.querySelectorAll('input[data-field]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const f = inp.dataset.field;
+        const v = parseFloat(inp.value);
+        const [a, b] = f.split('.');
+        if (b === undefined) t[a] = v; else t[a][+b] = v;
+        const out = inp.closest('label')?.querySelector('.val');
+        if (out) out.textContent = f.startsWith('rot') ? Math.round(v) + '' : v.toFixed(2);
+        changed();
+      });
+    });
+    const op = body.querySelector('#ed-op');
+    if (op) op.onchange = (e) => { pushUndo(); t.op = +e.target.value; changed(); };
+    body.querySelector('#ed-dup').onclick = duplicateSelected;
+    body.querySelector('#ed-del').onclick = deleteSelected;
+    body.querySelector('#ed-drop').onclick = dropSelected;
+    const te = body.querySelector('#ed-terrain');
+    if (te) te.onclick = openTerrainEditor;
+  }
+}
+function getPath(o, key) { const [a, b] = key.split('.'); return b === undefined ? o[a] : o[a][+b]; }
+
+function drawSkyThumb(c, p) {
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+  const g = ctx.createLinearGradient(0, H, 0, 0);
+  g.addColorStop(0, rgbCss(p.ground));
+  g.addColorStop(0.28, rgbCss(p.horizon));
+  g.addColorStop(1, rgbCss(p.zenith));
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  if (p.cloudCover > 0.2) {
+    ctx.globalAlpha = 0.35 * p.cloudCover;
+    ctx.fillStyle = rgbCss(p.cloudColor);
+    for (let i = 0; i < 5; i++) {
+      const y = H * (0.12 + i * 0.08);
+      ctx.beginPath();
+      ctx.ellipse((i * 37 + 14) % W, y, W * 0.32, H * 0.05, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+  // sun or moon
+  const isMoon = p.moonOn && p.sunEl < -5;
+  const el = isMoon ? p.moonEl : p.sunEl;
+  const col = isMoon ? p.moonColor : p.sunColor;
+  const sx = W * (0.18 + ((p.sunAz / 360) * 0.7) % 0.7);
+  const sy = H * (1 - clamp((el + 10) / 80, 0.08, 0.9));
+  const rr = Math.max(2, (isMoon ? p.moonSize : p.sunSize) * 2);
+  const rg = ctx.createRadialGradient(sx, sy, 0, sx, sy, rr * 3.2);
+  rg.addColorStop(0, rgbCss(col, 1));
+  rg.addColorStop(0.35, rgbCss(col, 0.9));
+  rg.addColorStop(1, rgbCss(col, 0));
+  ctx.fillStyle = rg;
+  ctx.beginPath(); ctx.arc(sx, sy, rr * 3.2, 0, Math.PI * 2); ctx.fill();
+}
+
+function renderSky(body) {
+  const s = scene.sky;
+  body.innerHTML = `<div class="grid6">${SKY_PRESETS.map((p, i) =>
+    `<button class="tile sky ${p.name === s.name ? 'active' : ''}" data-skypreset="${i}" title="${esc(p.name)}"><canvas width="72" height="50"></canvas></button>`).join('')}</div>
+  <div class="hint"><b>${esc(s.name)}</b></div>
+  <div class="section-title">Sun &amp; Moon</div>
+  ${range('Sun Azimuth', 'data-sky', 'sunAz', s.sunAz, 0, 360, 1, 0, '°')}
+  ${range('Sun Elevation', 'data-sky', 'sunEl', s.sunEl, -30, 90, 1, 0, '°')}
+  ${range('Sun Size', 'data-sky', 'sunSize', s.sunSize, 0.2, 6, 0.1, 1, '°')}
+  ${range('Sun Brightness', 'data-sky', 'sunIntensity', s.sunIntensity, 0, 6, 0.05, 2)}
+  <label class="row"><input type="checkbox" data-skycheck="moonOn" ${s.moonOn ? 'checked' : ''}><span>Moon on</span></label>
+  ${range('Moon Elevation', 'data-sky', 'moonEl', s.moonEl, -10, 90, 1, 0, '°')}
+  ${range('Moon Size', 'data-sky', 'moonSize', s.moonSize, 0.3, 4, 0.1, 1, '°')}
+  ${range('Moon Brightness', 'data-sky', 'moonIntensity', s.moonIntensity, 0, 4, 0.05, 2)}
+  <div class="section-title">Atmosphere</div>
+  ${range('Cloud Cover', 'data-sky', 'cloudCover', s.cloudCover, 0, 1, 0.01, 2)}
+  ${range('Haze / Fog', 'data-sky', 'hazeDensity', s.hazeDensity, 0, 1, 0.01, 2)}
+  ${range('Stars', 'data-sky', 'stars', s.stars, 0, 1, 0.01, 2)}
+  ${colorRow('Zenith', 'data-skycolor', 'zenith', s.zenith)}
+  ${colorRow('Horizon', 'data-skycolor', 'horizon', s.horizon)}
+  ${colorRow('Ground', 'data-skycolor', 'ground', s.ground)}
+  ${colorRow('Haze', 'data-skycolor', 'hazeColor', s.hazeColor)}
+  ${colorRow('Sun', 'data-skycolor', 'sunColor', s.sunColor)}
+  ${colorRow('Clouds', 'data-skycolor', 'cloudColor', s.cloudColor)}
+  <div class="hint">Pick a preset sky, then tune the sun, clouds, haze and colors.</div>`;
+  body.querySelectorAll('[data-skypreset]').forEach((b, i) => {
+    b.onclick = () => {
+      pushUndo();
+      scene.sky = skyFromPreset(SKY_PRESETS[i].name);
+      changed();
+      renderPalette();
+    };
+  });
+  body.querySelectorAll(':scope canvas').forEach((c, i) => drawSkyThumb(c, SKY_PRESETS[i]));
+  body.querySelectorAll('input[data-sky]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const k = inp.dataset.sky;
+      s[k] = parseFloat(inp.value);
+      const out = inp.closest('label')?.querySelector('.val');
+      if (out) {
+        const dec = (k === 'sunAz' || k === 'sunEl' || k === 'moonEl') ? 0 : (k === 'sunSize' || k === 'moonSize') ? 1 : 2;
+        out.textContent = s[k].toFixed(dec) + ((k === 'sunAz' || k === 'sunEl' || k === 'moonEl' || k === 'sunSize' || k === 'moonSize') ? '°' : '');
+      }
+      changed();
+    });
+  });
+  body.querySelectorAll('input[data-skycheck]').forEach((inp) => {
+    inp.addEventListener('change', () => { s[inp.dataset.skycheck] = inp.checked; changed(); });
+  });
+  body.querySelectorAll('input[data-skycolor]').forEach((inp) => {
+    inp.addEventListener('input', () => { s[inp.dataset.skycolor] = hex(inp.value); changed(); });
+  });
+}
+
+function matSwatchCss(name) {
+  const m = MATERIAL_PRESETS[name];
+  const c = m.color;
+  const hi = rgbCss(c.map((v) => Math.min(1, v * 0.45 + 0.55)));
+  const mid = rgbCss(c);
+  const lo = rgbCss(c.map((v) => v * 0.22));
+  return `radial-gradient(circle at 34% 28%, ${hi}, ${mid} 48%, ${lo} 100%)`;
+}
+function updateMatPreview() {
+  const p = $('mat-preview'), sel = getSelected();
+  if (!p || !sel) return;
+  const c = sel.mat.color;
+  p.style.background = `radial-gradient(circle at 34% 28%, ${rgbCss(c.map((v) => Math.min(1, v * 0.45 + 0.55)))}, ${rgbCss(c)} 48%, ${rgbCss(c.map((v) => v * 0.15))} 100%)`;
+}
+function renderMaterials(body) {
+  const sel = getSelected();
+  const tc = scene.terrainColors;
+  let html = `<div class="section-title">Preset Library</div><div class="grid4">${Object.keys(MATERIAL_PRESETS)
+    .filter((n) => n !== 'Terrain' && n !== 'Light' && n !== 'Water')
+    .map((name) => `<div class="swatch" data-matpreset="${esc(name)}" title="${esc(name)}" style="background:${matSwatchCss(name)}"></div>`).join('')}</div>`;
+  if (sel) {
+    html += `<div class="section-title">${esc(sel.name)}</div>`;
+    if (sel.type === OBJ.terrain) {
+      html += `${colorRow('Low (grass / sand)', 'data-tercolor', 'low', tc.low)}
+        ${colorRow('Mid (rock)', 'data-tercolor', 'mid', tc.mid)}
+        ${colorRow('High (snow)', 'data-tercolor', 'high', tc.high)}`;
+    } else {
+      html += `<div class="row"><div class="mat-preview" id="mat-preview" style="background:${matSwatchCss(sel.mat.name || 'Default')}"></div><div class="grow">
+        ${colorRow('Diffuse Color', 'data-matcolor', 'color', sel.mat.color)}
+        ${colorRow('Emissive Color', 'data-matcolor', 'emissive', sel.mat.emissive)}
+      </div></div>`;
+    }
+    const m = sel.mat;
+    html += `${range('Diffusion', 'data-matfield', 'diffuse', m.diffuse, 0, 1, 0.01, 2)}
+      ${range('Ambience', 'data-matfield', 'ambient', m.ambient, 0, 1, 0.01, 2)}
+      ${range('Specularity', 'data-matfield', 'specular', m.specular, 0, 1, 0.01, 2)}`;
+    if (sel.type !== OBJ.light) html += `${range('Metallicity', 'data-matfield', 'metallic', m.metallic, 0, 1, 0.01, 2)}
+      ${range('Reflection', 'data-matfield', 'reflection', m.reflection, 0, 1, 0.01, 2)}`;
+    if (sel.type === OBJ.water) html += `${range('Transparency', 'data-matfield', 'transparency', m.transparency, 0, 1, 0.01, 2)}`;
+    if (sel.type !== OBJ.light) html += `${range('Bump Height', 'data-matfield', 'bump', m.bump, 0, 1, 0.01, 2)}`;
+    html += `${range('Refraction (IOR)', 'data-matfield', 'ior', m.ior, 1, 2.5, 0.01, 2)}
+      ${range('Emissive Glow', 'data-matfield', 'emissiveIntensity', m.emissiveIntensity, 0, 3, 0.05, 2)}`;
+    if (sel.type === OBJ.light) html += `${range('Light Intensity', 'data-matfield', 'lightIntensity', m.lightIntensity, 0, 5, 0.05, 2)}`;
+    html += `<div class="hint">Presets replace the material of the selected object. Sliders edit it live.</div>`;
+  } else {
+    html += `<div class="hint">Select an object to edit its material.</div>`;
+  }
+  body.innerHTML = html;
+  body.querySelectorAll('[data-matpreset]').forEach((sw) => {
+    sw.onclick = () => {
+      const cur = getSelected();
+      if (!cur) { toast('Select an object first'); return; }
+      pushUndo();
+      const nm = sw.dataset.matpreset;
+      const wasTerrain = cur.type === OBJ.terrain;
+      cur.mat = materialFromPreset(nm);
+      if (wasTerrain) cur.mat.diffuse = 0.95;
+      if (cur.kind === 'tree') cur.mat.color = hex('#2f5a23');
+      changed();
+      renderPalette();
+    };
+  });
+  if (sel) {
+    body.querySelectorAll('input[data-tercolor]').forEach((inp) => {
+      inp.addEventListener('input', () => { scene.terrainColors[inp.dataset.tercolor] = hex(inp.value); changed(); });
+    });
+    body.querySelectorAll('input[data-matcolor]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const key = inp.dataset.matcolor;
+        if (key === 'emissive') sel.mat.emissive = hex(inp.value);
+        else sel.mat.color = hex(inp.value);
+        updateMatPreview();
+        changed();
+      });
+    });
+    body.querySelectorAll('input[data-matfield]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const k = inp.dataset.matfield;
+        const v = parseFloat(inp.value);
+        sel.mat[k] = v;
+        const out = inp.closest('label')?.querySelector('.val');
+        if (out) out.textContent = v.toFixed(2);
+        changed();
+      });
+    });
+  }
+}
+
+function renderControl(body) {
+  const c = scene.camera, d = scene.doc, a = scene.anim;
+  body.innerHTML = `<div class="section-title">Camera</div>
+  <div class="row">${[['Perspective', 0], ['Panoramic', 1], ['Fisheye', 2], ['Orthographic', 3]]
+    .map(([lbl, m]) => `<button class="btn small ${c.mode === m ? 'pressed' : ''}" data-projmode="${m}">${lbl}</button>`).join('')}</div>
+  ${range('Field of View', 'data-cam', 'fov', c.fov, 10, 120, 1, 0, '°')}
+  ${range('Roll', 'data-cam', 'roll', c.roll, -180, 180, 1, 0, '°')}
+  <div class="hint">Drag the viewport to orbit. Shift-drag or right-drag to pan. Wheel zooms. Drag an object to move it (Alt-drag = vertical).</div>
+  <div class="section-title">Document</div>
+  <div class="row">
+    <div class="field"><span>Width</span><input type="number" id="doc-w" min="64" max="4096" value="${d.width}" style="width:74px"></div>
+    <div class="field"><span>Height</span><input type="number" id="doc-h" min="64" max="4096" value="${d.height}" style="width:74px"></div>
+    <button class="btn small" id="doc-apply" style="align-self:flex-end">Apply</button>
+  </div>
+  <div class="row"><select id="doc-preset">
+    <option value="">Preset size…</option>
+    <option value="640x480">640 × 480 (4:3)</option>
+    <option value="800x600">800 × 600 (4:3)</option>
+    <option value="1024x768">1024 × 768 (4:3)</option>
+    <option value="1280x720">1280 × 720 (16:9)</option>
+    <option value="1600x1200">1600 × 1200 (4:3)</option>
+    <option value="1920x1080">1920 × 1080 (16:9)</option>
+  </select></div>
+  <div class="section-title">Render</div>
+  <div class="row"><span>Quality</span><select id="render-quality" style="width:auto">
+    <option value="4" ${state.quality === 4 ? 'selected' : ''}>Draft (4 samples)</option>
+    <option value="24" ${state.quality === 24 ? 'selected' : ''}>Good (24 samples)</option>
+    <option value="96" ${state.quality === 96 ? 'selected' : ''}>Best (96 samples)</option>
+  </select></div>
+  <div class="row">
+    <button class="btn" id="ctl-render">Render (Ctrl+R)</button>
+    <button class="btn" id="ctl-disk">Render to Disk…</button>
+  </div>
+  <button class="btn" id="ctl-anim">Render Animation…</button>
+  <div class="section-title">Animation</div>
+  <div class="row"><span>FPS</span><input type="number" id="anim-fps" min="1" max="60" value="${a.fps}" style="width:58px">
+    <span>Frames</span><input type="number" id="anim-frames" min="2" max="600" value="${a.frames}" style="width:70px"></div>
+  <div class="hint">Set the frame on the timeline, place the camera or object, then click Add Key.</div>`;
+  body.querySelectorAll('[data-projmode]').forEach((b) => {
+    b.onclick = () => { scene.camera.mode = +b.dataset.projmode; changed(); renderPalette(); };
+  });
+  body.querySelectorAll('input[data-cam]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      const k = inp.dataset.cam, v = parseFloat(inp.value);
+      scene.camera[k] = v;
+      const out = inp.closest('label')?.querySelector('.val');
+      if (out) out.textContent = Math.round(v) + '°';
+      changed();
+    });
+  });
+  const applyDoc = (w, h) => {
+    w = clamp(Math.round(w) || 640, 64, 4096);
+    h = clamp(Math.round(h) || 480, 64, 4096);
+    scene.doc.width = w; scene.doc.height = h;
+    resizeViewport();
+    changed();
+    renderPalette();
+    toast(`Document ${w} × ${h}`);
+  };
+  body.querySelector('#doc-apply').onclick = () => applyDoc(+body.querySelector('#doc-w').value, +body.querySelector('#doc-h').value);
+  body.querySelector('#doc-preset').onchange = (e) => {
+    if (!e.target.value) return;
+    const [w, h] = e.target.value.split('x').map(Number);
+    applyDoc(w, h);
+  };
+  const q = body.querySelector('#render-quality');
+  q.onchange = () => { state.quality = +q.value; };
+  body.querySelector('#ctl-render').onclick = renderToViewport;
+  body.querySelector('#ctl-disk').onclick = openRenderDialog;
+  body.querySelector('#ctl-anim').onclick = openAnimDialog;
+  body.querySelector('#anim-fps').onchange = (e) => {
+    scene.anim.fps = clamp(+e.target.value || 12, 1, 60);
+    buildTimeline();
+    renderPalette();
+  };
+  body.querySelector('#anim-frames').onchange = (e) => {
+    scene.anim.frames = clamp(+e.target.value || 60, 2, 600);
+    scene.anim.frame = Math.min(scene.anim.frame, scene.anim.frames - 1);
+    buildTimeline();
+    renderPalette();
+  };
+}
+
+/* =====================================================================
+   terrain editor
+   ===================================================================== */
+function openTerrainEditor() {
+  const t = scene.objects.find((o) => o.type === OBJ.terrain);
+  if (!t) { toast('Create a Terrain first'); return; }
+  closeDialogs();
+  pushUndo();
+  const size = scene.terrainMap.size;
+  const original = {
+    data: Float32Array.from(scene.terrainMap.data),
+    scale: [...t.scale], pos: [...t.pos],
+  };
+  let brushMode = 'raise', brushRadius = 8, painting = false;
+  let seed = 21, octaves = 5, preset = 'mountains';
+
+  const dlg = openDialog(`<div class="dialog" style="width:660px">
+    <div class="dialog-head"><span>Terrain Editor — ${esc(t.name)}</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="tered">
+        <div class="tered-tools">
+          <div class="section-title">Elevation</div>
+          <select id="ter-preset">${TERRAIN_PRESETS.map((p) => `<option value="${p}">${p[0].toUpperCase() + p.slice(1)}</option>`).join('')}</select>
+          ${range('Octaves', 'data-ter', 'octaves', 5, 2, 8, 1, 0)}
+          <label class="slider">Seed<span class="srow"><input type="range" id="ter-seed" min="1" max="99" step="1" value="21"><span class="val">21</span></span></label>
+          <button class="btn" id="ter-generate">Generate</button>
+          <div class="section-title">Filtering</div>
+          <div class="row">
+            <button class="btn small" data-filter="blur">Blur</button>
+            <button class="btn small" data-filter="sharpen">Sharpen</button>
+            <button class="btn small" data-filter="erode">Erode</button>
+          </div>
+          <div class="row">
+            <button class="btn small" data-filter="invert">Invert</button>
+            <button class="btn small" data-filter="noise">Noise</button>
+            <button class="btn small" data-filter="terraces">Terraces</button>
+          </div>
+          <div class="section-title">Paintbrush</div>
+          <select id="ter-brush"><option value="raise">Raise</option><option value="lower">Lower</option></select>
+          <label class="slider">Size<span class="srow"><input type="range" id="ter-radius" min="2" max="30" step="1" value="8"><span class="val">8</span></span></label>
+          <div class="hint">Drag on the canvas to paint height.</div>
+        </div>
+        <div class="tered-canvas-wrap"><canvas id="tercanvas"></canvas></div>
+        <div class="tered-right">
+          <div class="section-title">Terrain Object</div>
+          <label class="slider">Height<span class="srow"><input type="range" id="ter-height" min="0.05" max="1.5" step="0.01" value="${t.scale[1]}"><span class="val">${t.scale[1].toFixed(2)}</span></span></label>
+          <label class="slider">Width<span class="srow"><input type="range" id="ter-width" min="0.5" max="3" step="0.01" value="${t.scale[0]}"><span class="val">${t.scale[0].toFixed(2)}</span></span></label>
+          <button class="btn" id="ter-import">Import Picture…</button>
+          <div class="hint">Import any image: its brightness becomes the height map. White is high, black is low.</div>
+          <button class="btn small" id="ter-reset">Revert All</button>
+        </div>
+      </div>
+      <div class="dlg-foot">
+        <button class="btn" id="ter-ok">OK</button>
+        <button class="btn" id="ter-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>`);
+
+  const cv = dlg.querySelector('#tercanvas');
+  cv.width = size; cv.height = size;
+  const c2 = cv.getContext('2d');
+  function repaint() {
+    const img = c2.createImageData(size, size);
+    const d = scene.terrainMap.data;
+    for (let i = 0; i < d.length; i++) {
+      const v = Math.round(clamp01(d[i]) * 255);
+      img.data[i * 4] = v; img.data[i * 4 + 1] = v; img.data[i * 4 + 2] = v; img.data[i * 4 + 3] = 255;
+    }
+    c2.putImageData(img, 0, 0);
+  }
+  function commit() {
+    scene.terrainMap.bytes = toBytes(scene.terrainMap.data);
+    repaint();
+    changed();
+  }
+  repaint();
+
+  dlg.querySelector('#ter-preset').onchange = (e) => { preset = e.target.value; };
+  dlg.querySelectorAll('input[data-ter]').forEach((inp) => {
+    inp.addEventListener('input', () => {
+      octaves = parseInt(inp.value, 10);
+      const out = inp.closest('label')?.querySelector('.val');
+      if (out) out.textContent = octaves;
+    });
+  });
+  const seedInp = dlg.querySelector('#ter-seed');
+  seedInp.oninput = () => { seed = parseInt(seedInp.value, 10); seedInp.parentElement.querySelector('.val').textContent = seed; };
+  dlg.querySelector('#ter-generate').onclick = () => {
+    const prev = preset !== 'mountains' ? preset : 'mountains';
+    scene.terrainMap.data = generateTerrain({ size, preset: prev, seed, octaves });
+    commit();
+    toast('Terrain generated: ' + prev);
+  };
+  dlg.querySelectorAll('[data-filter]').forEach((b) => {
+    b.onclick = () => {
+      const d = scene.terrainMap.data;
+      const f = b.dataset.filter;
+      if (f === 'blur') blur(d, size, size, 2);
+      else if (f === 'sharpen') sharpen(d, size, size, 0.5);
+      else if (f === 'erode') { scene.terrainMap.data = erode(d, size, size, 0.7, 5); }
+      else if (f === 'invert') { invert(d); }
+      else if (f === 'noise') addNoise(d, Math.floor(Math.random() * 999), 0.07);
+      else if (f === 'terraces') quantize(d, 6);
+      commit();
+    };
+  });
+  dlg.querySelector('#ter-brush').onchange = (e) => { brushMode = e.target.value; };
+  const rad = dlg.querySelector('#ter-radius');
+  rad.oninput = () => { brushRadius = parseInt(rad.value, 10); rad.parentElement.querySelector('.val').textContent = brushRadius; };
+  function paint(e) {
+    const r = cv.getBoundingClientRect();
+    const fx = clamp((e.clientX - r.left) / r.width, 0, 0.9999);
+    const fy = clamp((e.clientY - r.top) / r.height, 0, 0.9999);
+    const x = Math.floor(fx * size), y = Math.floor(fy * size);
+    applyBrush(scene.terrainMap.data, size, size, x, y, brushRadius, brushMode === 'raise' ? 0.055 : -0.055);
+    commit();
+  }
+  cv.addEventListener('pointerdown', (e) => { cv.setPointerCapture(e.pointerId); painting = true; paint(e); });
+  cv.addEventListener('pointermove', (e) => { if (painting) paint(e); });
+  cv.addEventListener('pointerup', () => { painting = false; });
+  cv.addEventListener('pointercancel', () => { painting = false; });
+  const hInp = dlg.querySelector('#ter-height'), wInp = dlg.querySelector('#ter-width');
+  hInp.oninput = () => {
+    t.scale[1] = parseFloat(hInp.value);
+    hInp.parentElement.querySelector('.val').textContent = t.scale[1].toFixed(2);
+    touch();
+  };
+  wInp.oninput = () => {
+    const v = parseFloat(wInp.value);
+    t.scale[0] = v; t.scale[2] = v;
+    wInp.parentElement.querySelector('.val').textContent = v.toFixed(2);
+    touch();
+  };
+  dlg.querySelector('#ter-import').onclick = () => {
+    const input = $('file-image');
+    input.value = '';
+    input.onchange = () => {
+      const f = input.files && input.files[0];
+      if (!f) return;
+      const img = new Image();
+      img.onload = () => {
+        const tmp = document.createElement('canvas'); tmp.width = size; tmp.height = size;
+        const tx = tmp.getContext('2d');
+        tx.drawImage(img, 0, 0, size, size);
+        const px = tx.getImageData(0, 0, size, size).data;
+        const arr = new Float32Array(size * size);
+        for (let i = 0; i < arr.length; i++) {
+          arr[i] = (px[i * 4] * 0.299 + px[i * 4 + 1] * 0.587 + px[i * 4 + 2] * 0.114) / 255;
+        }
+        scene.terrainMap.data = normalize(arr);
+        commit();
+        toast('Picture imported as terrain');
+      };
+      img.onerror = () => toast('Could not read that image');
+      img.src = URL.createObjectURL(f);
+    };
+    input.click();
+  };
+  const revert = () => {
+    scene.terrainMap.data = Float32Array.from(original.data);
+    scene.terrainMap.bytes = toBytes(scene.terrainMap.data);
+    t.scale = [...original.scale];
+    t.pos = [...original.pos];
+    dlg.remove();
+    changed();
+    if (state.palette === 'edit' || state.palette === 'materials') renderPalette();
+  };
+  dlg.querySelector('#ter-reset').onclick = revert;
+  dlg.querySelector('#ter-cancel').onclick = revert;
+  dlg.querySelector('#ter-ok').onclick = () => {
+    dlg.remove();
+    changed();
+    toast('Terrain updated');
+  };
+  dlg.querySelector('[data-close]').onclick = () => { dlg.remove(); changed(); };
+}
+
+/* =====================================================================
+   serialization, files
+   ===================================================================== */
+function serializeScene() {
+  const c = structuredClone(scene);
+  c.anim.playing = false;
+  c.terrainMap = { size: scene.terrainMap.size, bytes: b64(scene.terrainMap.bytes) };
+  return JSON.stringify(c);
+}
+function deserializeScene(text) {
+  let o;
+  try { o = JSON.parse(text); } catch { throw new Error('This is not a Bryce Web scene file. Binary .br3 scenes from the 1997 software are not supported.'); }
+  if (!o || !Array.isArray(o.objects) || !o.camera || !o.sky) throw new Error('Scene file is missing required fields.');
+  if (o.terrainMap && typeof o.terrainMap.bytes === 'string') {
+    const bytes = unb64(o.terrainMap.bytes);
+    const size = o.terrainMap.size || Math.round(Math.sqrt(bytes.length));
+    o.terrainMap = { size, bytes, data: fromBytes(bytes) };
+  } else if (!o.terrainMap) {
+    const size = 128;
+    const data = generateTerrain({ size, preset: 'island', seed: 3 });
+    o.terrainMap = { size, data, bytes: toBytes(data) };
+  }
+  o.doc = o.doc || { width: 640, height: 480 };
+  o.terrainColors = o.terrainColors || { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') };
+  o.anim = o.anim || { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } };
+  o.anim.playing = false;
+  o.anim.frame = o.anim.frame || 0;
+  o.anim.tracks = o.anim.tracks || { camera: [], objects: {} };
+  o.anim.tracks.camera = o.anim.tracks.camera || [];
+  o.anim.tracks.objects = o.anim.tracks.objects || {};
+  for (const ob of o.objects) {
+    ob.rot = ob.rot || [0, 0, 0];
+    ob.op = ob.op ?? 0;
+    ob.mat = Object.assign(materialFromPreset('Default'), ob.mat || {});
+  }
+  return o;
+}
+function saveScene() {
+  download('bryce-scene.br3.json', new Blob([serializeScene()], { type: 'application/json' }));
+  toast('Scene saved');
+}
+function newScene() {
+  pushUndo();
+  scene = makeDefaultScene();
+  state.selected = null;
+  state.maxSamples = 32;
+  buildTimeline();
+  resizeViewport();
+  renderPalette();
+  changed();
+  toast('New scene');
+}
+function resetCamera() {
+  pushUndo();
+  scene.camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 };
+  changed();
+  toast('Camera reset');
+}
+
+/* =====================================================================
+   render jobs & dialogs
+   ===================================================================== */
+function closeDialogs() { const l = $('modal-layer'); if (l) l.innerHTML = ''; }
+function openDialog(html) {
+  const layer = $('modal-layer');
+  const wrap = document.createElement('div');
+  wrap.innerHTML = html;
+  const dlg = wrap.firstElementChild;
+  layer.appendChild(dlg);
+  dlg.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => { dlg.remove(); }));
+  return dlg;
+}
+
+function startRenderJob({ w, h, samples, onProgress, onDone, onCancel }) {
+  state.busy = true;
+  const job = { cancel: false };
+  state.job = job;
+  renderer.beginOffscreen(w, h);
+  let i = 0;
+  const finish = () => { state.busy = false; state.job = null; };
+  const step = () => {
+    if (job.cancel) { finish(); onCancel && onCancel(); touch(); return; }
+    const t0 = performance.now();
+    do {
+      renderer.offscreenSample(scene, i, i === 0 ? [0, 0] : haltonJitter(i));
+      i++;
+    } while (i < samples && performance.now() - t0 < 28);
+    onProgress && onProgress(i, samples);
+    if (i < samples) setTimeout(step, 0);
+    else {
+      const img = renderer.readOffscreen();
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      c.getContext('2d').putImageData(new ImageData(img.data, w, h), 0, 0);
+      finish();
+      onDone(c);
+      touch();
+    }
+  };
+  setTimeout(step, 30);
+  return job;
+}
+function saveCanvasPng(cnv, name) {
+  cnv.toBlob((blob) => { if (blob) download(name, blob); }, 'image/png');
+}
+function saveImage() {
+  if (state.busy) { toast('A render is already running'); return; }
+  const w = clamp(scene.doc.width, 64, 2048), h = clamp(scene.doc.height, 64, 2048);
+  toast(`Rendering ${w}×${h} image…`);
+  startRenderJob({
+    w, h, samples: Math.max(24, state.quality),
+    onProgress: () => {},
+    onDone: (cnv) => { saveCanvasPng(cnv, 'bryce-render.png'); toast('Image saved'); },
+  });
+}
+function openRenderDialog() {
+  closeDialogs();
+  const d = scene.doc;
+  const dlg = openDialog(`<div class="dialog" style="width:480px">
+    <div class="dialog-head"><span>Render to Disk</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="row">
+        <div class="field"><span>Width</span><input type="number" id="rd-w" min="64" max="4096" value="${d.width}" style="width:86px"></div>
+        <div class="field"><span>Height</span><input type="number" id="rd-h" min="64" max="4096" value="${d.height}" style="width:86px"></div>
+        <div class="field"><span>Samples</span><select id="rd-q">
+          <option value="4">Draft (4)</option>
+          <option value="24" ${state.quality === 24 ? 'selected' : ''}>Good (24)</option>
+          <option value="96" ${state.quality === 96 ? 'selected' : ''}>Best (96)</option>
+          <option value="192">Final (192)</option>
+        </select></div>
+      </div>
+      <div class="hint">The raytracer runs in this browser. Big sizes with many samples can take a while. Stop cancels the render.</div>
+      <div class="row"><button class="btn" id="rd-start">Render</button><button class="btn" id="rd-stop" disabled>Stop</button><span id="rd-progress" class="hint"></span></div>
+      <div id="rd-result"></div>
+      <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
+    </div>
+  </div>`);
+  const pr = dlg.querySelector('#rd-progress');
+  dlg.querySelector('#rd-start').onclick = () => {
+    const w = clamp(Math.round(+dlg.querySelector('#rd-w').value) || d.width, 64, 4096);
+    const h = clamp(Math.round(+dlg.querySelector('#rd-h').value) || d.height, 64, 4096);
+    const samples = +dlg.querySelector('#rd-q').value;
+    dlg.querySelector('#rd-start').disabled = true;
+    dlg.querySelector('#rd-stop').disabled = false;
+    dlg.querySelector('#rd-result').innerHTML = '';
+    startRenderJob({
+      w, h, samples,
+      onProgress: (i, n) => { pr.textContent = `Sample ${i} / ${n}`; },
+      onDone: (cnv) => {
+        pr.textContent = 'Done';
+        dlg.querySelector('#rd-start').disabled = false;
+        dlg.querySelector('#rd-stop').disabled = true;
+        const res = dlg.querySelector('#rd-result');
+        res.innerHTML = '';
+        cnv.style.maxWidth = '100%';
+        cnv.style.display = 'block';
+        cnv.style.border = '2px solid #444';
+        res.appendChild(cnv);
+        const b = document.createElement('button');
+        b.className = 'btn'; b.textContent = 'Save PNG'; b.style.marginTop = '6px';
+        b.onclick = () => { saveCanvasPng(cnv, 'bryce-render.png'); toast('Image saved'); };
+        res.appendChild(document.createElement('br'));
+        res.appendChild(b);
+        res.appendChild(document.createTextNode(` ${w}×${h} · ${samples} samples`));
+      },
+      onCancel: () => {
+        pr.textContent = 'Cancelled';
+        dlg.querySelector('#rd-start').disabled = false;
+        dlg.querySelector('#rd-stop').disabled = true;
+      },
+    });
+  };
+  dlg.querySelector('#rd-stop').onclick = () => { if (state.job) state.job.cancel = true; };
+}
+
+/* ---------------- animation ---------------- */
+function lerpTrack(keys, f) {
+  if (f <= keys[0].f) return keys[0];
+  if (f >= keys[keys.length - 1].f) return keys[keys.length - 1];
+  let i = 0;
+  while (i < keys.length - 1 && keys[i + 1].f < f) i++;
+  const a = keys[i], b = keys[i + 1];
+  const t = (f - a.f) / ((b.f - a.f) || 1);
+  const L = (x, y) => x + (y - x) * t;
+  const out = { ...a };
+  if (typeof a.lon === 'number') {
+    out.lon = L(a.lon, b.lon); out.lat = L(a.lat, b.lat); out.dist = L(a.dist, b.dist);
+    out.fov = L(a.fov ?? 42, b.fov ?? 42);
+    out.target = [0, 1, 2].map((k) => L(a.target[k], b.target[k]));
+  }
+  if (a.pos) {
+    out.pos = [0, 1, 2].map((k) => L(a.pos[k], b.pos[k]));
+    out.rot = [0, 1, 2].map((k) => L(a.rot[k], b.rot[k]));
+    out.scale = [0, 1, 2].map((k) => L(a.scale[k], b.scale[k]));
+  }
+  return out;
+}
+function evalAnim(frame) {
+  const a = scene.anim;
+  if (!a || !a.tracks) return;
+  const cam = (a.tracks.camera || []).slice().sort((x, y) => x.f - y.f);
+  if (cam.length) {
+    const k = lerpTrack(cam, frame), c = scene.camera;
+    c.lon = k.lon; c.lat = k.lat; c.dist = k.dist; c.fov = k.fov ?? c.fov; c.target = [...k.target];
+  }
+  const ot = a.tracks.objects || {};
+  for (const id of Object.keys(ot)) {
+    const o = scene.objects.find((x) => x.id === id);
+    const keys = ot[id].slice().sort((x, y) => x.f - y.f);
+    if (!o || !keys.length) continue;
+    const k = lerpTrack(keys, frame);
+    o.pos = [...k.pos]; o.rot = [...k.rot]; o.scale = [...k.scale];
+  }
+}
+function upsertKey(arr, k) {
+  const i = arr.findIndex((x) => x.f === k.f);
+  if (i >= 0) arr[i] = k; else arr.push(k);
+}
+function addKey() {
+  const a = scene.anim, f = Math.round(a.frame), c = scene.camera;
+  a.tracks.camera = a.tracks.camera || [];
+  upsertKey(a.tracks.camera, { f, lon: c.lon, lat: c.lat, dist: c.dist, fov: c.fov, target: [...c.target] });
+  const sel = getSelected();
+  if (sel && sel.type < OBJ.light) {
+    a.tracks.objects[sel.id] = a.tracks.objects[sel.id] || [];
+    upsertKey(a.tracks.objects[sel.id], { f, pos: [...sel.pos], rot: [...sel.rot], scale: [...sel.scale] });
+  }
+  toast(`Key added at frame ${f}` + (sel && sel.type < OBJ.light ? ` (camera + ${sel.name})` : ' (camera)'));
+}
+function deleteKey() {
+  const a = scene.anim, f = Math.round(a.frame);
+  a.tracks.camera = (a.tracks.camera || []).filter((k) => k.f !== f);
+  const sel = getSelected();
+  if (sel && a.tracks.objects[sel.id]) a.tracks.objects[sel.id] = a.tracks.objects[sel.id].filter((k) => k.f !== f);
+  toast(`Key deleted at frame ${f}`);
+}
+let playTs = 0;
+function animLoop(ts) {
+  const a = scene.anim;
+  if (!a.playing) return;
+  const dt = Math.min(0.12, (ts - playTs) / 1000);
+  playTs = ts;
+  a.frame = (a.frame + dt * a.fps) % a.frames;
+  evalAnim(Math.floor(a.frame));
+  updateTimelineUI();
+  state.maxSamples = 1;
+  resetFlag = true;
+  if (!rafId && !state.busy) rafId = requestAnimationFrame(loop);
+  requestAnimationFrame(animLoop);
+}
+function togglePlay() {
+  const a = scene.anim;
+  if (a.playing) {
+    a.playing = false;
+    state.maxSamples = 32;
+    changed();
+  } else {
+    a.playing = true;
+    if (a.frame >= a.frames - 1) a.frame = 0;
+    playTs = performance.now();
+    requestAnimationFrame(animLoop);
+    toast('Playing animation');
+  }
+  updateTimelineUI();
+}
+function updateTimelineUI() {
+  const a = scene.anim;
+  const sl = $('tl-slider'), lab = $('tl-frame'), pb = $('tl-play');
+  if (!sl) return;
+  if (document.activeElement !== sl) sl.value = a.frame;
+  if (lab) lab.textContent = `Frame ${Math.floor(a.frame)} / ${a.frames - 1}`;
+  if (pb) pb.textContent = a.playing ? '❚❚' : '▶';
+}
+
+async function runAnimationRender(samples, onProgress, isCancelled) {
+  if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) {
+    throw new Error('This browser cannot record canvas video (MediaRecorder missing).');
+  }
+  const w = clamp(scene.doc.width, 64, 1280), h = clamp(scene.doc.height, 64, 1280);
+  const c2 = document.createElement('canvas'); c2.width = w; c2.height = h;
+  const ctx = c2.getContext('2d');
+  const stream = c2.captureStream(0);
+  const track = stream.getVideoTracks()[0];
+  const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_000_000 });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((res) => { rec.onstop = res; });
+  rec.start();
+  const savedFrame = scene.anim.frame;
+  const frames = scene.anim.frames;
+  for (let f = 0; f < frames; f++) {
+    if (isCancelled()) break;
+    evalAnim(f);
+    renderer.beginOffscreen(w, h);
+    for (let i = 0; i < samples; i++) renderer.offscreenSample(scene, i, i === 0 ? [0, 0] : haltonJitter(i));
+    const img = renderer.readOffscreen();
+    ctx.putImageData(new ImageData(img.data, w, h), 0, 0);
+    track.requestFrame();
+    onProgress(f + 1, frames);
+    await new Promise((r) => setTimeout(r, 1000 / Math.max(1, scene.anim.fps)));
+  }
+  rec.stop();
+  await stopped;
+  evalAnim(savedFrame);
+  return new Blob(chunks, { type: 'video/webm' });
+}
+function openAnimDialog() {
+  closeDialogs();
+  const dlg = openDialog(`<div class="dialog" style="width:520px">
+    <div class="dialog-head"><span>Render Animation</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="hint">Records ${scene.anim.frames} frames at ${scene.anim.fps} fps as WebM video. Animation is recorded in real time in this browser tab. Keep the tab open.</div>
+      <div class="row">
+        <div class="field"><span>Samples per frame</span><select id="ra-q">
+          <option value="1">Fast (1)</option><option value="2" selected>Draft (2)</option><option value="4">Good (4)</option></select></div>
+        <button class="btn" id="ra-start">Render Animation</button>
+        <button class="btn" id="ra-stop" disabled>Stop</button>
+      </div>
+      <div class="row"><span id="ra-progress" class="hint"></span></div>
+      <div id="ra-result"></div>
+      <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
+    </div>
+  </div>`);
+  const pr = dlg.querySelector('#ra-progress');
+  let cancelled = false;
+  dlg.querySelector('#ra-start').onclick = async () => {
+    if (scene.anim.playing) togglePlay();
+    cancelled = false;
+    state.busy = true;
+    dlg.querySelector('#ra-start').disabled = true;
+    dlg.querySelector('#ra-stop').disabled = false;
+    const samples = +dlg.querySelector('#ra-q').value;
+    try {
+      const blob = await runAnimationRender(samples, (i, n) => { pr.textContent = `Rendering ${i} / ${n}`; }, () => cancelled);
+      pr.textContent = cancelled ? 'Cancelled' : 'Done';
+      if (!cancelled) {
+        const url = URL.createObjectURL(blob);
+        const res = dlg.querySelector('#ra-result');
+        res.innerHTML = '';
+        const vid = document.createElement('video');
+        vid.controls = true; vid.src = url; vid.style.width = '100%'; vid.style.maxWidth = '420px'; vid.style.display = 'block';
+        res.appendChild(vid);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'bryce-animation.webm'; a.className = 'btn'; a.textContent = 'Save WebM'; a.style.display = 'inline-block'; a.style.marginTop = '6px';
+        res.appendChild(a);
+      }
+    } catch (err) {
+      console.error(err);
+      pr.textContent = 'Error: ' + err.message;
+      toast('Animation render failed');
+    }
+    state.busy = false;
+    dlg.querySelector('#ra-start').disabled = false;
+    dlg.querySelector('#ra-stop').disabled = true;
+    touch();
+    if (state.palette === 'control') renderPalette();
+  };
+  dlg.querySelector('#ra-stop').onclick = () => { cancelled = true; };
+}
+
+function openDocDialog() {
+  closeDialogs();
+  const d = scene.doc;
+  const dlg = openDialog(`<div class="dialog" style="width:360px">
+    <div class="dialog-head"><span>Document Setup</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="row">
+        <div class="field"><span>Width</span><input type="number" id="dd-w" min="64" max="4096" value="${d.width}" style="width:90px"></div>
+        <div class="field"><span>Height</span><input type="number" id="dd-h" min="64" max="4096" value="${d.height}" style="width:90px"></div>
+      </div>
+      <div class="hint">The working window keeps this aspect ratio. Render to Disk can use any size.</div>
+      <div class="dlg-foot"><button class="btn" id="dd-apply">OK</button><button class="btn" data-close>Cancel</button></div>
+    </div>
+  </div>`);
+  dlg.querySelector('#dd-apply').onclick = () => {
+    scene.doc.width = clamp(Math.round(+dlg.querySelector('#dd-w').value) || 640, 64, 4096);
+    scene.doc.height = clamp(Math.round(+dlg.querySelector('#dd-h').value) || 480, 64, 4096);
+    dlg.remove();
+    resizeViewport();
+    changed();
+    renderPalette();
+    toast(`Document ${scene.doc.width} × ${scene.doc.height}`);
+  };
+}
+function openShortcuts() {
+  closeDialogs();
+  openDialog(`<div class="dialog" style="width:420px">
+    <div class="dialog-head"><span>Keyboard Shortcuts</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body" style="font-size:11px;line-height:1.6">
+      <div><b>Ctrl+1…5</b> — Create / Edit / Sky &amp; Fog / Materials / Control palette</div>
+      <div><b>Ctrl+R</b> — Render in the working window</div>
+      <div><b>Ctrl+E</b> — Terrain Editor</div>
+      <div><b>Ctrl+Z</b> — Undo</div>
+      <div><b>Ctrl+S</b> — Save scene (.br3.json)</div>
+      <div><b>Ctrl+D</b> — Duplicate selected object</div>
+      <div><b>Esc</b> — Toggle Wireframe / Bitmap display</div>
+      <div><b>Delete</b> — Delete selected object</div>
+      <div><b>Drag</b> — Orbit camera · <b>Shift/right-drag</b> — Pan · <b>Wheel</b> — Zoom</div>
+      <div><b>Drag object</b> — Move on ground plane · <b>Alt-drag</b> — Move vertically</div>
+      <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
+    </div>
+  </div>`);
+}
+function openAbout() {
+  closeDialogs();
+  openDialog(`<div class="dialog" style="width:420px">
+    <div class="dialog-head"><span>About Bryce 3D — Web</span><button class="btn small" data-close>×</button></div>
+    <div class="dialog-body">
+      <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
+      <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension .br3.json; binary .br3 files are not supported.</div>
+      <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
+      <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
+    </div>
+  </div>`);
+}
+function openRenderHelp() { openRenderDialog(); }
+
+/* =====================================================================
+   menus / tabs / rail / timeline
+   ===================================================================== */
+const MENUS = [
+  ['File', [
+    ['New Scene', '', () => newScene()],
+    ['Open Scene…', '', () => $('file-open').click()],
+    ['Save Scene', 'Ctrl+S', saveScene],
+    null,
+    ['Save Image…', '', saveImage],
+    ['Document Setup…', '', openDocDialog],
+  ]],
+  ['Edit', [
+    ['Undo', 'Ctrl+Z', undo],
+    null,
+    ['Reset Scene', '', () => newScene()],
+    ['Reset Camera', '', resetCamera],
+  ]],
+  ['Objects', [
+    ['Attributes…', '', () => setPalette('edit')],
+    ['Edit Terrain', 'Ctrl+E', openTerrainEditor],
+    ['Duplicate', 'Ctrl+D', duplicateSelected],
+    ['Drop to Ground', '', dropSelected],
+    ['Delete', 'Delete', deleteSelected],
+  ]],
+  ['Render', [
+    ['Render', 'Ctrl+R', renderToViewport],
+    ['Render to Disk…', '', openRenderDialog],
+    ['Render Animation…', '', openAnimDialog],
+    null,
+    ['Save Image…', '', saveImage],
+  ]],
+  ['Help', [
+    ['Keyboard Shortcuts', '', openShortcuts],
+    ['About Bryce 3D — Web', '', openAbout],
+  ]],
+];
+let dropEl = null;
+function closeMenu() {
+  if (dropEl) { dropEl.remove(); dropEl = null; }
+  document.querySelectorAll('.menu.open').forEach((m) => m.classList.remove('open'));
+}
+function openMenu(idx, anchor) {
+  closeMenu();
+  const m = MENUS[idx];
+  const drop = document.createElement('div');
+  drop.className = 'menu-drop';
+  drop.style.left = anchor.offsetLeft + 'px';
+  m[1].forEach((it) => {
+    if (!it) { const sep = document.createElement('div'); sep.className = 'sep'; drop.appendChild(sep); return; }
+    const row = document.createElement('div');
+    row.innerHTML = `<span>${esc(it[0])}</span><span>${esc(it[1])}</span>`;
+    row.onclick = (e) => { e.stopPropagation(); closeMenu(); it[2] && it[2](); };
+    drop.appendChild(row);
+  });
+  anchor.appendChild(drop);
+  anchor.classList.add('open');
+  dropEl = drop;
+}
+function buildMenus() {
+  const host = $('menus');
+  host.innerHTML = '';
+  MENUS.forEach((m, i) => {
+    const b = document.createElement('div');
+    b.className = 'menu';
+    b.textContent = m[0];
+    b.onclick = (e) => { e.stopPropagation(); if (b.classList.contains('open')) { closeMenu(); } else openMenu(i, b); };
+    host.appendChild(b);
+  });
+  document.addEventListener('click', closeMenu);
+}
+const TABS = [['create', 'Create'], ['edit', 'Edit'], ['sky', 'Sky & Fog'], ['materials', 'Materials'], ['control', 'Control']];
+const RAIL_ICONS = {
+  create: '<svg viewBox="0 0 32 32"><rect width="32" height="32" fill="none"/><polygon points="3,25 12,7 18,18 22,12 29,25" fill="#8a5a2b" stroke="#3a2410"/><rect x="3" y="25" width="26" height="3" fill="#3c7a3c"/></svg>',
+  edit: '<svg viewBox="0 0 32 32"><rect x="8" y="9" width="16" height="16" fill="#c9a15b" stroke="#3a2410"/><path d="M16 3v5M16 26v4M4 17h5M24 17h4" stroke="#3a2410" stroke-width="2"/><path d="M16 6l-3 3M16 6l3 3M16 28l-3-3M16 28l3-3" stroke="#3a2410" stroke-width="2" fill="none"/></svg>',
+  sky: '<svg viewBox="0 0 32 32"><circle cx="11" cy="11" r="6" fill="#e9a23a" stroke="#7a4a12"/><path d="M8 22a6 6 0 0111-2 5 5 0 016 5H8a4 4 0 010-7z" fill="#f3f3f3" stroke="#555"/></svg>',
+  materials: '<svg viewBox="0 0 32 32"><defs><radialGradient id="mg" cx="35%" cy="30%" r="75%"><stop offset="0" stop-color="#fff"/><stop offset=".45" stop-color="#c8512f"/><stop offset="1" stop-color="#3a1410"/></radialGradient></defs><circle cx="16" cy="16" r="11" fill="url(#mg)" stroke="#3a2410"/></svg>',
+  control: '<svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="11" fill="#d8d4c8" stroke="#3a2410"/><path d="M16 16l7-7" stroke="#3a2410" stroke-width="2.4"/><circle cx="16" cy="16" r="3" fill="#8a5a2b"/><path d="M16 5v3M16 24v3M5 16h3M24 16h3" stroke="#3a2410"/></svg>',
+};
+function setPalette(p) { state.palette = p; renderPalette(); }
+function buildTabs() {
+  const tabs = $('tabs');
+  const rail = $('rail');
+  tabs.innerHTML = '';
+  TABS.forEach(([id, label]) => {
+    const b = document.createElement('button');
+    b.className = 'tab'; b.dataset.pal = id; b.textContent = label;
+    b.onclick = () => setPalette(id);
+    tabs.appendChild(b);
+  });
+  const sp = document.createElement('div'); sp.className = 'tab-spacer'; tabs.appendChild(sp);
+  const rb = document.createElement('button');
+  rb.className = 'tab render'; rb.textContent = 'Render';
+  rb.onclick = renderToViewport;
+  tabs.appendChild(rb);
+  rail.innerHTML = '';
+  TABS.forEach(([id, label]) => {
+    const b = document.createElement('button');
+    b.className = 'rail-btn'; b.dataset.pal = id; b.title = label;
+    b.innerHTML = RAIL_ICONS[id] || label[0];
+    b.onclick = () => setPalette(id);
+    rail.appendChild(b);
+  });
+}
+function buildTimeline() {
+  const tl = $('timeline');
+  if (!tl) return;
+  tl.innerHTML = `<button class="btn small" id="tl-play">${scene.anim.playing ? '❚❚' : '▶'}</button>
+    <span id="tl-frame" style="min-width:92px">Frame ${Math.floor(scene.anim.frame)} / ${scene.anim.frames - 1}</span>
+    <div class="grow"><input type="range" id="tl-slider" min="0" max="${scene.anim.frames - 1}" step="1" value="${Math.floor(scene.anim.frame)}"></div>
+    <button class="btn small" id="tl-addkey">Add Key</button>
+    <button class="btn small" id="tl-delkey">Del Key</button>
+    <span class="hint">${scene.anim.fps} fps</span>`;
+  tl.querySelector('#tl-play').onclick = togglePlay;
+  const sl = tl.querySelector('#tl-slider');
+  sl.oninput = () => {
+    if (scene.anim.playing) { scene.anim.playing = false; }
+    scene.anim.frame = +sl.value;
+    evalAnim(scene.anim.frame);
+    scene.anim.playing = false;
+    state.maxSamples = 32;
+    changed();
+    updateTimelineUI();
+    if (state.palette === 'edit') renderPalette();
+  };
+  tl.querySelector('#tl-addkey').onclick = addKey;
+  tl.querySelector('#tl-delkey').onclick = deleteKey;
+  updateTimelineUI();
+}
+
+/* =====================================================================
+   viewport interaction
+   ===================================================================== */
+let drag = null;
+overlay.addEventListener('pointerdown', (e) => {
+  if (state.busy) return;
+  overlay.setPointerCapture && overlay.setPointerCapture(e.pointerId);
+  const pos = eventPos(e);
+  const hit = pickObject(pos.x, pos.y);
+  if (e.button === 0 && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+    if (hit) {
+      if (state.selected !== hit.id) select(hit.id);
+      const b = cameraBasis(scene.camera);
+      const ray = rayFromScreen(pos.x, pos.y);
+      const startHit = rayPlane(ray, hit.pos[1]);
+      drag = {
+        mode: 'obj', obj: hit, sx: e.clientX, sy: e.clientY, px: pos.x, py: pos.y,
+        before: structuredClone(scene), pushed: false, moved: false,
+        y0: hit.pos[1], startHit, initPos: [...hit.pos], alt: e.altKey,
+      };
+      return;
+    }
+    drag = { mode: 'orbit', sx: e.clientX, sy: e.clientY, moved: false, clickedEmpty: true };
+    return;
+  }
+  drag = { mode: 'pan', sx: e.clientX, sy: e.clientY };
+});
+overlay.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (drag.mode === 'orbit') {
+    const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 1.5) drag.moved = true;
+    if (drag.moved) {
+      scene.camera.lon -= dx * 0.35;
+      scene.camera.lat = clamp(scene.camera.lat + dy * 0.35, -85, 88);
+      drag.sx = e.clientX; drag.sy = e.clientY;
+      state.maxSamples = 32;
+      touch();
+    }
+    return;
+  }
+  if (drag.mode === 'pan') {
+    const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+    drag.sx = e.clientX; drag.sy = e.clientY;
+    const b = cameraBasis(scene.camera);
+    const s = (2 * scene.camera.dist * b.tanFov) / Math.max(1, overlay.clientHeight);
+    for (let i = 0; i < 3; i++) scene.camera.target[i] += (-b.right[i] * dx + b.up[i] * dy) * s;
+    state.maxSamples = 32;
+    touch();
+    return;
+  }
+  if (drag.mode === 'obj') {
+    const pos = eventPos(e);
+    if (Math.hypot(pos.x - drag.px, pos.y - drag.py) > 2) drag.moved = true;
+    if (!drag.moved) return;
+    if (!drag.pushed) {
+      state.undo.push(drag.before);
+      if (state.undo.length > 20) state.undo.shift();
+      drag.pushed = true;
+    }
+    const o = drag.obj;
+    if (e.altKey || drag.alt) {
+      const b = cameraBasis(scene.camera);
+      const dyCss = (e.clientY - drag.sy) / Math.max(1, overlay.clientHeight);
+      o.pos[1] = drag.initPos[1] - dyCss * 2 * scene.camera.dist * b.tanFov;
+      o.pos[0] = drag.initPos[0]; o.pos[2] = drag.initPos[2];
+    } else {
+      const ray = rayFromScreen(pos.x, pos.y);
+      const hp = rayPlane(ray, drag.y0);
+      if (hp && drag.startHit) {
+        o.pos[0] = drag.initPos[0] + (hp[0] - drag.startHit[0]);
+        o.pos[2] = drag.initPos[2] + (hp[2] - drag.startHit[2]);
+      }
+    }
+    state.maxSamples = 32;
+    touch();
+    if (state.palette === 'edit') renderPalette();
+  }
+});
+function endDrag(e) {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  if (d.mode === 'orbit' && !d.moved && d.clickedEmpty) select(null);
+  if (d.mode === 'obj') {
+    state.maxSamples = 32;
+    if (d.moved) { changed(); renderPalette(); }
+    else { changed(); }
+  }
+  if (d.mode === 'orbit' && d.moved) changed();
+  if (d.mode === 'pan') changed();
+}
+overlay.addEventListener('pointerup', endDrag);
+overlay.addEventListener('pointercancel', endDrag);
+overlay.addEventListener('contextmenu', (e) => e.preventDefault());
+overlay.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  if (state.busy) return;
+  scene.camera.dist = clamp(scene.camera.dist * Math.exp(e.deltaY * 0.0012), 0.5, 40);
+  state.maxSamples = 32;
+  touch();
+}, { passive: false });
+
+/* =====================================================================
+   keyboard & file inputs
+   ===================================================================== */
+document.addEventListener('keydown', (e) => {
+  const tag = (e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'select' || tag === 'textarea') return;
+  const k = e.key.toLowerCase();
+  if (e.ctrlKey || e.metaKey) {
+    if (k === 'z') { e.preventDefault(); undo(); }
+    else if (k === 's') { e.preventDefault(); saveScene(); }
+    else if (k === 'r') { e.preventDefault(); renderToViewport(); }
+    else if (k === 'e') { e.preventDefault(); openTerrainEditor(); }
+    else if (k === 'd') { e.preventDefault(); duplicateSelected(); }
+    else if (['1', '2', '3', '4', '5'].includes(e.key)) { e.preventDefault(); setPalette(TABS[+e.key - 1][0]); }
+    return;
+  }
+  if (e.key === 'Escape') {
+    const dialogs = $('modal-layer').querySelectorAll('.dialog');
+    if (dialogs.length) { closeDialogs(); changed(); return; }
+    if (state.displayMode === 'bitmap') setDisplayMode('wireframe');
+    else if (state.displayMode === 'wireframe') setDisplayMode('wireboth');
+    else setDisplayMode('bitmap');
+    return;
+  }
+  if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelected(); }
+});
+$('file-open').addEventListener('change', (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const loaded = deserializeScene(String(reader.result));
+      pushUndo();
+      scene = loaded;
+      scene.anim.playing = false;
+      state.selected = null;
+      state.maxSamples = 32;
+      buildTimeline();
+      resizeViewport();
+      renderPalette();
+      changed();
+      toast('Scene loaded');
+    } catch (err) {
+      toast(err.message || 'Could not open that file');
+    }
+  };
+  reader.readAsText(f);
+  e.target.value = '';
+});
+
+/* =====================================================================
+   boot
+   ===================================================================== */
+function boot() {
+  buildMenus();
+  buildTabs();
+  buildTimeline();
+  renderPalette();
+  resizeViewport();
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => { resizeViewport(); changed(); }).observe($('viewport'));
+  } else {
+    window.addEventListener('resize', () => { resizeViewport(); changed(); });
+  }
+  window.addEventListener('resize', () => { resizeViewport(); changed(); });
+  $('palette-head').addEventListener('click', () => {
+    // cycle palettes, like clicking the collapsed Bryce palette header
+    const i = TABS.findIndex((t) => t[0] === state.palette);
+    setPalette(TABS[(i + 2) % TABS.length][0]);
+  });
+  changed();
+  if (renderer) {
+    const b = cameraBasis(scene.camera);
+    drawOverlay();
+  }
+}
+boot();
+
+// expose for debugging / tests in browser console
+window.bryce = {
+  get scene() { return scene; }, set scene(v) { scene = v; },
+  state, renderer, serializeScene, deserializeScene, evalAnim, changed,
+};

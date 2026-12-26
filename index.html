@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bryce 3D — Web (1997)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="A browser recreation of MetaCreations Bryce 3D (1997): terrains, sky, materials and a raytracer, rendered with WebGL 2.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <div id="menubar">
+    <div class="brand"><span class="logo">B3</span> Bryce 3D</div>
+    <div class="menus" id="menus"></div>
+    <div class="menu-right">1997 · WebGL 2</div>
+  </div>
+  <div id="work">
+    <div id="rail"></div>
+    <div id="palette">
+      <div id="palette-head"><span id="palette-title">Create</span><span class="triangle">▾</span></div>
+      <div id="palette-body"></div>
+    </div>
+    <div id="stage">
+      <div id="tabs"></div>
+      <div id="viewport">
+        <div id="viewbox">
+          <canvas id="gl"></canvas>
+          <canvas id="overlay"></canvas>
+          <div id="nav"><canvas id="navcanvas" width="96" height="72"></canvas></div>
+          <div id="render-badge" hidden>Rendering…</div>
+        </div>
+      </div>
+      <div id="statusbar"><span id="status-text">Ready</span><span id="status-right"></span></div>
+      <div id="timeline"></div>
+    </div>
+  </div>
+</div>
+<div id="modal-layer"></div>
+<div id="toast" hidden></div>
+<input type="file" id="file-open" accept=".json,.br3.json,.br3" hidden>
+<input type="file" id="file-image" accept="image/*" hidden>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

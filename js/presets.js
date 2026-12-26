@@ -1,0 +1,226 @@
+// Scene data: object types, sky presets, material presets, default scene.
+import { generateTerrain, sampleBilinear, toBytes, mulberry32 } from './terrain.js';
+
+export function hex(h) {
+  const s = h.replace('#', '');
+  return [parseInt(s.slice(0, 2), 16) / 255, parseInt(s.slice(2, 4), 16) / 255, parseInt(s.slice(4, 6), 16) / 255];
+}
+export function rgbToHex(c) {
+  const t = (v) => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0');
+  return '#' + t(c[0]) + t(c[1]) + t(c[2]);
+}
+export function rgbCss(c, a = 1) {
+  return `rgba(${Math.round(c[0] * 255)},${Math.round(c[1] * 255)},${Math.round(c[2] * 255)},${a})`;
+}
+
+export const OBJ = {
+  sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
+  rock: 6, tree: 7, plane: 8, disc: 9, light: 10, terrain: 11, water: 12,
+};
+export const KIND_BY_TYPE = Object.fromEntries(Object.entries(OBJ).map(([k, v]) => [v, k]));
+
+export const KIND_INFO = {
+  sphere: { label: 'Sphere', icon: '●', scale: [0.32, 0.32, 0.32], mat: 'Plastic Red' },
+  box: { label: 'Cube', icon: '■', scale: [0.3, 0.3, 0.3], mat: 'Wood' },
+  cylinder: { label: 'Cylinder', icon: '▮', scale: [0.28, 0.32, 0.28], mat: 'Metal' },
+  cone: { label: 'Cone', icon: '▲', scale: [0.3, 0.32, 0.3], mat: 'Plastic Orange' },
+  torus: { label: 'Torus', icon: '◎', scale: [0.3, 0.3, 0.3], mat: 'Gold' },
+  pyramid: { label: 'Pyramid', icon: '◭', scale: [0.3, 0.32, 0.3], mat: 'Sand' },
+  plane: { label: 'Plane', icon: '▬', scale: [1.2, 0.06, 1.2], mat: 'Sand' },
+  disc: { label: 'Disc', icon: '◉', scale: [0.5, 0.06, 0.5], mat: 'Chrome' },
+  rock: { label: 'Rock', icon: '⬟', scale: [0.25, 0.25, 0.25], mat: 'Rock' },
+  tree: { label: 'Tree', icon: '♠', scale: [0.42, 0.42, 0.42], mat: 'Tree' },
+  light: { label: 'Light', icon: '☀', scale: [0.12, 0.12, 0.12], mat: 'Light' },
+  terrain: { label: 'Terrain', icon: '⛰', scale: [1.3, 0.42, 1.3], mat: 'Terrain' },
+  water: { label: 'Water', icon: '≈', scale: [1, 1, 1], mat: 'Water' },
+};
+
+const MBASE = {
+  diffuse: 0.85, ambient: 0.25, specular: 0.2, metallic: 0, reflection: 0.05,
+  transparency: 0, ior: 1.5, bump: 0, emissive: [0, 0, 0], emissiveIntensity: 0,
+  lightIntensity: 1.4, color: hex('#bfbfbf'),
+};
+
+export const MATERIAL_PRESETS = {
+  'Default': { ...MBASE },
+  'Plastic Red': { ...MBASE, color: hex('#c0392b'), specular: 0.55, reflection: 0.06 },
+  'Plastic Blue': { ...MBASE, color: hex('#2f6fb5'), specular: 0.55, reflection: 0.06 },
+  'Plastic Orange': { ...MBASE, color: hex('#d98032'), specular: 0.5, reflection: 0.05 },
+  'Metal': { ...MBASE, color: hex('#9aa0a6'), diffuse: 0.55, ambient: 0.12, specular: 0.65, metallic: 0.85, reflection: 0.35 },
+  'Chrome': { ...MBASE, color: hex('#d8dde4'), diffuse: 0.35, ambient: 0.1, specular: 0.85, metallic: 1, reflection: 0.85 },
+  'Gold': { ...MBASE, color: hex('#e8b33a'), diffuse: 0.45, ambient: 0.14, specular: 0.75, metallic: 1, reflection: 0.6 },
+  'Glass': { ...MBASE, color: hex('#cfe6ee'), diffuse: 0.3, ambient: 0.1, specular: 0.8, reflection: 0.3, transparency: 0.82, ior: 1.5 },
+  'Water': { ...MBASE, color: hex('#16414f'), diffuse: 0.5, ambient: 0.2, specular: 0.6, reflection: 0.6, transparency: 0.3, ior: 1.33, bump: 0.1 },
+  'Rock': { ...MBASE, color: hex('#7d7568'), diffuse: 0.88, ambient: 0.26, specular: 0.08, bump: 0.55 },
+  'Grass': { ...MBASE, color: hex('#4a7a2e'), diffuse: 0.9, ambient: 0.3, specular: 0.05, bump: 0.25 },
+  'Wood': { ...MBASE, color: hex('#7a4a28'), diffuse: 0.85, ambient: 0.22, specular: 0.1, bump: 0.4 },
+  'Snow': { ...MBASE, color: hex('#eef1f5'), diffuse: 0.85, ambient: 0.42, specular: 0.22, bump: 0.12 },
+  'Sand': { ...MBASE, color: hex('#c7b183'), diffuse: 0.9, ambient: 0.3, specular: 0.05, bump: 0.3 },
+  'Lava': { ...MBASE, color: hex('#c93d0e'), diffuse: 0.8, ambient: 0.3, specular: 0.25, emissive: hex('#ff5a10'), emissiveIntensity: 1.1, bump: 0.45 },
+  'Matte Black': { ...MBASE, color: hex('#1c1c1f'), diffuse: 0.95, ambient: 0.15, specular: 0.02, reflection: 0 },
+  'Tree': { ...MBASE, color: hex('#2f5a23'), diffuse: 0.9, ambient: 0.28, specular: 0.06, bump: 0.3 },
+  'Terrain': { ...MBASE, color: hex('#5c4c3a'), diffuse: 0.95, ambient: 0.34, specular: 0.08, bump: 0.12 },
+  'Light': { ...MBASE, color: hex('#fff2d8'), diffuse: 0.2, ambient: 0.1, specular: 0, emissive: hex('#fff2d8'), emissiveIntensity: 1.6, lightIntensity: 1.5 },
+};
+
+export function materialFromPreset(name, overrides = {}) {
+  const p = MATERIAL_PRESETS[name] || MATERIAL_PRESETS.Default;
+  const m = structuredClone(p);
+  m.name = name;
+  Object.assign(m, overrides);
+  return m;
+}
+
+export const SKY_PRESETS = [
+  {
+    name: 'Blue Skies', zenith: hex('#2b5fa6'), horizon: hex('#bcd6ea'), ground: hex('#59634c'),
+    hazeColor: hex('#c2d4e2'), hazeDensity: 0.16, sunColor: hex('#fff6dd'), sunAz: 135, sunEl: 38,
+    sunSize: 1.3, sunIntensity: 3.0, cloudCover: 0.4, cloudColor: hex('#ffffff'),
+    stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.9,
+  },
+  {
+    name: 'Sunrise', zenith: hex('#26355e'), horizon: hex('#ffa561'), ground: hex('#4a3c38'),
+    hazeColor: hex('#ffb37a'), hazeDensity: 0.3, sunColor: hex('#ffcf8a'), sunAz: 135, sunEl: 6,
+    sunSize: 2.0, sunIntensity: 3.2, cloudCover: 0.42, cloudColor: hex('#ffd9c2'),
+    stars: 0.06, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+  {
+    name: 'Sunset', zenith: hex('#241a45'), horizon: hex('#ff7a3c'), ground: hex('#3a2a2a'),
+    hazeColor: hex('#ff8b55'), hazeDensity: 0.28, sunColor: hex('#ff9a55'), sunAz: 135, sunEl: 3,
+    sunSize: 2.2, sunIntensity: 3.4, cloudCover: 0.5, cloudColor: hex('#ffb08a'),
+    stars: 0.15, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+  {
+    name: 'Psychedelic Sunset', zenith: hex('#5a1a7e'), horizon: hex('#ff4e93'), ground: hex('#28143a'),
+    hazeColor: hex('#ff5e9e'), hazeDensity: 0.3, sunColor: hex('#ffc4e6'), sunAz: 135, sunEl: 2,
+    sunSize: 2.6, sunIntensity: 3.2, cloudCover: 0.48, cloudColor: hex('#ff8cc6'),
+    stars: 0.2, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+  {
+    name: 'Golden Hour', zenith: hex('#3b5c94'), horizon: hex('#ffd08a'), ground: hex('#5a4a33'),
+    hazeColor: hex('#ffd9a6'), hazeDensity: 0.24, sunColor: hex('#ffd88c'), sunAz: 135, sunEl: 13,
+    sunSize: 1.8, sunIntensity: 3.0, cloudCover: 0.3, cloudColor: hex('#ffe8cc'),
+    stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+  {
+    name: 'Overcast', zenith: hex('#8a939c'), horizon: hex('#cdd2d6'), ground: hex('#4e5254'),
+    hazeColor: hex('#c0c5c9'), hazeDensity: 0.42, sunColor: hex('#e6e8ea'), sunAz: 135, sunEl: 32,
+    sunSize: 0.5, sunIntensity: 1.2, cloudCover: 0.92, cloudColor: hex('#e8ebee'),
+    stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.5,
+  },
+  {
+    name: 'Storm', zenith: hex('#2a2e36'), horizon: hex('#6f767e'), ground: hex('#22262a'),
+    hazeColor: hex('#555c64'), hazeDensity: 0.5, sunColor: hex('#98a2ad'), sunAz: 135, sunEl: 16,
+    sunSize: 0.6, sunIntensity: 1.0, cloudCover: 0.97, cloudColor: hex('#565d68'),
+    stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.5,
+  },
+  {
+    name: 'Night', zenith: hex('#070b18'), horizon: hex('#121a30'), ground: hex('#05070c'),
+    hazeColor: hex('#101828'), hazeDensity: 0.12, sunColor: hex('#9aa6c8'), sunAz: 135, sunEl: -18,
+    sunSize: 0.8, sunIntensity: 0.3, cloudCover: 0.22, cloudColor: hex('#1c2436'),
+    stars: 1.0, moonOn: true, moonAz: 135, moonEl: 34, moonSize: 1.3, moonColor: hex('#c9d5ff'), moonIntensity: 1.4,
+  },
+  {
+    name: 'Moonlit', zenith: hex('#0e1730'), horizon: hex('#2a3a5e'), ground: hex('#0a0f1c'),
+    hazeColor: hex('#22304e'), hazeDensity: 0.18, sunColor: hex('#aab6dc'), sunAz: 135, sunEl: -14,
+    sunSize: 0.8, sunIntensity: 0.35, cloudCover: 0.28, cloudColor: hex('#3a4a6e'),
+    stars: 1.0, moonOn: true, moonAz: 135, moonEl: 30, moonSize: 1.6, moonColor: hex('#d6e0ff'), moonIntensity: 2.0,
+  },
+  {
+    name: 'Alien', zenith: hex('#163f3b'), horizon: hex('#9fdc9e'), ground: hex('#1d3324'),
+    hazeColor: hex('#8fd0a4'), hazeDensity: 0.24, sunColor: hex('#fff0a2'), sunAz: 135, sunEl: 26,
+    sunSize: 2.4, sunIntensity: 2.6, cloudCover: 0.48, cloudColor: hex('#d2f5c9'),
+    stars: 0.35, moonOn: true, moonAz: 250, moonEl: 40, moonSize: 1.0, moonColor: hex('#b6ffd9'), moonIntensity: 0.8,
+  },
+  {
+    name: 'Mars', zenith: hex('#75482f'), horizon: hex('#dda173'), ground: hex('#4f2e1d'),
+    hazeColor: hex('#d99e70'), hazeDensity: 0.45, sunColor: hex('#f4cf9e'), sunAz: 135, sunEl: 20,
+    sunSize: 1.5, sunIntensity: 2.5, cloudCover: 0.16, cloudColor: hex('#e7bd92'),
+    stars: 0.05, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+  {
+    name: 'Misty Morning', zenith: hex('#8fa4bd'), horizon: hex('#e9e9e2'), ground: hex('#6a715f'),
+    hazeColor: hex('#e6e7e1'), hazeDensity: 0.58, sunColor: hex('#fff0d2'), sunAz: 135, sunEl: 9,
+    sunSize: 2.0, sunIntensity: 2.0, cloudCover: 0.34, cloudColor: hex('#f6f4ee'),
+    stars: 0, moonOn: false, moonAz: 300, moonEl: 25, moonSize: 1.1, moonColor: hex('#c8d4ff'), moonIntensity: 0.6,
+  },
+];
+
+export function skyFromPreset(name) {
+  const p = SKY_PRESETS.find((s) => s.name === name) || SKY_PRESETS[0];
+  return structuredClone(p);
+}
+
+export function terrainHeightAt(scene, x, z) {
+  const t = scene.objects.find((o) => o.type === OBJ.terrain);
+  if (!t || !t.scale[0] || !t.scale[2]) return 0;
+  // terrain rotation is usually 0; approximate for rotated objects
+  const dx = (x - t.pos[0]) / t.scale[0];
+  const dz = (z - t.pos[2]) / t.scale[2];
+  if (dx < -1 || dx > 1 || dz < -1 || dz > 1) return 0;
+  const h = sampleBilinear(scene.terrainMap.data, scene.terrainMap.size, scene.terrainMap.size, dx * 0.5 + 0.5, dz * 0.5 + 0.5);
+  return t.pos[1] + h * t.scale[1];
+}
+
+let idSeq = 1;
+export function newId(prefix) { return prefix + (idSeq++) + '_' + Math.floor(Math.random() * 46656).toString(36); }
+
+export function makeObject(scene, kind, opts = {}) {
+  const info = KIND_INFO[kind];
+  const type = OBJ[kind];
+  const scale = Array.isArray(info.scale) ? [...info.scale] : [info.scale, info.scale, info.scale];
+  const mat = materialFromPreset(info.mat);
+  const o = {
+    id: newId(kind), kind, type, name: kind[0].toUpperCase() + kind.slice(1) + ' ' + scene.objects.length,
+    pos: [0, 0, 0], rot: [0, 0, 0], scale, op: 0, mat,
+  };
+  if (opts.pos) o.pos = [...opts.pos];
+  if (opts.name) o.name = opts.name;
+  return o;
+}
+
+export function makeDefaultScene() {
+  const size = 128;
+  const data = generateTerrain({ size, preset: 'island', seed: 11, octaves: 5 });
+  const scene = {
+    version: 1,
+    doc: { width: 640, height: 480 },
+    camera: { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
+    sky: skyFromPreset('Blue Skies'),
+    terrainColors: { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') },
+    terrainMap: { size, data, bytes: toBytes(data) },
+    objects: [],
+    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
+  };
+  idSeq = 1;
+  // terrain
+  const ter = makeObject(scene, 'terrain', { name: 'Island Terrain', pos: [0, 0, 0] });
+  scene.objects.push(ter);
+  // water
+  const water = makeObject(scene, 'water', { name: 'Water', pos: [0, 0.055, 0] });
+  scene.objects.push(water);
+  // tree
+  const treeGround = terrainHeightAt(scene, -0.35, 0.05);
+  const tree = makeObject(scene, 'tree', { name: 'Tree', pos: [-0.35, treeGround + 0.37, 0.05] });
+  tree.scale = [0.42, 0.42, 0.42];
+  tree.rot = [0, 25, 0];
+  scene.objects.push(tree);
+  // rocks
+  for (const [x, z, s, ry] of [[0.42, -0.12, 0.2, 40], [0.08, 0.4, 0.13, 110]]) {
+    const g = terrainHeightAt(scene, x, z);
+    const rock = makeObject(scene, 'rock', { pos: [x, g + s * 0.8, z] });
+    rock.scale = [s, s * 0.9, s];
+    rock.rot = [0, ry, 0];
+    scene.objects.push(rock);
+  }
+  // a small gold sphere as accent
+  const g2 = terrainHeightAt(scene, 0.15, -0.38);
+  const orb = makeObject(scene, 'sphere', { name: 'Sphere', pos: [0.15, g2 + 0.14, -0.38] });
+  orb.scale = [0.14, 0.14, 0.14];
+  scene.objects.push(orb);
+  // light
+  const light = makeObject(scene, 'light', { name: 'Light', pos: [-1.2, 1.1, 1.0] });
+  light.mat.color = hex('#ffe3b0');
+  scene.objects.push(light);
+  return scene;
+}

@@ -58,6 +58,7 @@ void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }
 const TRACE_FRAG = `#version 300 es
 precision highp float;
 precision highp int;
+precision highp sampler2DArray;
 
 out vec4 outColor;
 

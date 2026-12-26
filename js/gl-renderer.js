@@ -13,6 +13,17 @@ export const MAX_TEXTURES = 8;
 export const TEX_SIZE = 512;
 export const TEX_MODE_ID = { planar: 0, box: 1, spherical: 2, cylindrical: 3, picture: 4 };
 export const MAX_GRADIENT_STOPS = 8;
+export const MAX_TERRAINS = 4;
+export const TER_LAYER_SIZE = 256; // heightmap texture-array layer edge
+/* Depth of field (batch 3): aperture 0 = pinhole (off). Lens radius in
+   world units; the shader jitters the ray origin on this disc and
+   re-aims at the focal point, so progressive samples converge to a
+   sharp focal plane with blurred foreground/background. */
+export function dofSettings(cam) {
+  const aperture = Math.max(0, Math.min(1, Number(cam?.dofAperture) || 0));
+  const focus = Math.max(0.2, Math.min(40, Number(cam?.dofFocus) || 3.5));
+  return { focus, aperture, lensRadius: aperture * 0.14 };
+}
 
 /* Orbit tuning (batch-2 QA: one drag flipped lon -140deg / lat to clamp).
    A full-width drag should turn roughly 240deg, bounded for tiny/huge
@@ -70,6 +81,7 @@ uniform sampler2D uPrev;
 uniform vec3 uCamPos, uCamRight, uCamUp, uCamFwd;
 uniform float uTanFov, uAspect, uOrthoSize;
 uniform int uProjMode;
+uniform float uDofFocus, uDofAperture;
 
 uniform vec3 uSkyZenith, uSkyHorizon, uSkyGround;
 uniform vec3 uSunDir, uSunColor, uHazeColor, uCloudColor;
@@ -96,13 +108,16 @@ uniform sampler2DArray uTexArray;
 uniform vec3 uLightPos[MAXLIGHT];
 uniform vec3 uLightCol[MAXLIGHT];
 
-uniform int uTerIdx, uWaterIdx, uTerSize;
-uniform sampler2D uTerrainMap;
+uniform int uWaterIdx;
+uniform int uObjTerLayer[MAXOBJ]; // heightmap layer per object, -1 = none
+const int MAXTER = ${MAX_TERRAINS};
 const int MAXGRAD = ${MAX_GRADIENT_STOPS};
-uniform int uTerGradN;
-uniform float uTerGradAt[MAXGRAD];
-uniform vec3 uTerGradCol[MAXGRAD];
-uniform vec3 uTerSlopeCol;
+uniform sampler2DArray uTerrainMaps;
+uniform int uTerSizeArr[MAXTER];
+uniform int uTerGradNArr[MAXTER];
+uniform float uTerGradAt[MAXTER*MAXGRAD];
+uniform vec3 uTerGradCol[MAXTER*MAXGRAD];
+uniform vec3 uTerSlopeCol[MAXTER];
 
 // ---------- noise ----------
 float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*0.1031); p3 += dot(p3, p3.yzx+33.33); return fract((p3.x+p3.y)*p3.z); }
@@ -224,28 +239,31 @@ vec3 calcNormalSDF(vec3 p){
 }
 
 // ---------- terrain ----------
-float terTexel(ivec2 ij){
-  ij = clamp(ij, ivec2(0), ivec2(uTerSize - 1));
-  vec2 rg = texelFetch(uTerrainMap, ij, 0).rg;
+float terTexel(int layer, int size, ivec2 ij){
+  ij = clamp(ij, ivec2(0), ivec2(size - 1));
+  vec2 rg = texelFetch(uTerrainMaps, ivec3(ij, layer), 0).rg;
   return (floor(rg.r*255.0 + 0.5)*256.0 + floor(rg.g*255.0 + 0.5)) / 65535.0;
 }
-float terHeightLocal(vec2 xz){
+float terHeightLocal(int layer, vec2 xz){
+  if(layer < 0) return -1.0;
+  int size = uTerSizeArr[layer];
   vec2 uv = xz*0.5 + 0.5;
   if(uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) return -1.0;
-  vec2 px = uv * float(uTerSize - 1);
+  vec2 px = uv * float(size - 1);
   ivec2 i0 = ivec2(floor(px));
   vec2 f = px - vec2(i0);
-  float a = terTexel(i0), b = terTexel(i0 + ivec2(1, 0));
-  float c = terTexel(i0 + ivec2(0, 1)), d = terTexel(i0 + ivec2(1, 1));
+  float a = terTexel(layer, size, i0), b = terTexel(layer, size, i0 + ivec2(1, 0));
+  float c = terTexel(layer, size, i0 + ivec2(0, 1)), d = terTexel(layer, size, i0 + ivec2(1, 1));
   return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-bool traceTerrain(vec3 ro, vec3 rd, float tmax, out float tHit){
+bool traceTerrain(vec3 ro, vec3 rd, float tmax, int obj, out float tHit){
   tHit = 1e9;
-  if(uTerIdx < 0) return false;
-  mat3 invR = uObjInvRot[uTerIdx];
-  vec3 sc = uObjScale[uTerIdx];
-  vec3 lro = invR * (ro - uObjPos[uTerIdx]) / sc;
+  int layer = uObjTerLayer[obj];
+  if(layer < 0) return false;
+  mat3 invR = uObjInvRot[obj];
+  vec3 sc = uObjScale[obj];
+  vec3 lro = invR * (ro - uObjPos[obj]) / sc;
   vec3 lrd = invR * rd / sc;
   if(abs(lrd.y) < 1e-6 && abs(lrd.x) < 1e-6 && abs(lrd.z) < 1e-6) return false;
   vec3 inv = 1.0 / lrd;
@@ -258,7 +276,7 @@ bool traceTerrain(vec3 ro, vec3 rd, float tmax, out float tHit){
   float t = tn;
   for(int i = 0; i < 96; i++){
     vec3 p = lro + lrd*t;
-    float h = terHeightLocal(p.xz);
+    float h = terHeightLocal(layer, p.xz);
     if(h < 0.0) { t += 0.01; if(t > tf) break; continue; }
     float dy = p.y - h;
     if(dy < 0.0015){ tHit = t; return true; }
@@ -268,12 +286,12 @@ bool traceTerrain(vec3 ro, vec3 rd, float tmax, out float tHit){
   return false;
 }
 
-vec3 terNormalLocal(vec2 xz){
+vec3 terNormalLocal(int layer, vec2 xz){
   float e = 0.006;
-  float hx1 = terHeightLocal(xz + vec2(e, 0.0));
-  float hx0 = terHeightLocal(xz - vec2(e, 0.0));
-  float hz1 = terHeightLocal(xz + vec2(0.0, e));
-  float hz0 = terHeightLocal(xz - vec2(0.0, e));
+  float hx1 = terHeightLocal(layer, xz + vec2(e, 0.0));
+  float hx0 = terHeightLocal(layer, xz - vec2(e, 0.0));
+  float hz1 = terHeightLocal(layer, xz + vec2(0.0, e));
+  float hz0 = terHeightLocal(layer, xz - vec2(0.0, e));
   if(hx1 < 0.0) hx1 = hx0;
   if(hx0 < 0.0) hx0 = hx1;
   if(hz1 < 0.0) hz1 = hz0;
@@ -333,8 +351,11 @@ void sceneHit(vec3 ro, vec3 rd, out float tOut, out int objOut, out int kindOut)
     if(t > 32.0) break;
   }
   if(oid >= 0){ objOut = oid; kindOut = 1; }
-  float tt;
-  if(traceTerrain(ro, rd, tOut, tt) && tt < tOut){ tOut = tt; objOut = uTerIdx; kindOut = 2; }
+  for(int i = 0; i < uNumObj; i++){
+    if(uObjType[i] != 11) continue;
+    float tt;
+    if(traceTerrain(ro, rd, tOut, i, tt) && tt < tOut){ tOut = tt; objOut = i; kindOut = 2; }
+  }
   if(uWaterIdx >= 0){
     float y = uObjPos[uWaterIdx].y;
     if(abs(rd.y) > 1e-5){
@@ -350,12 +371,13 @@ float shadowRay(vec3 p, vec3 l, float maxd){
     vec3 q = p + l*t;
     int id;
     float d = mapSDF(q, id, true);
-    if(uTerIdx >= 0){
-      mat3 invR = uObjInvRot[uTerIdx];
-      vec3 sc = uObjScale[uTerIdx];
-      vec3 lq = invR * (q - uObjPos[uTerIdx]) / sc;
+    for(int ti = 0; ti < uNumObj; ti++){
+      if(uObjType[ti] != 11) continue;
+      mat3 invR = uObjInvRot[ti];
+      vec3 sc = uObjScale[ti];
+      vec3 lq = invR * (q - uObjPos[ti]) / sc;
       if(lq.x > -1.0 && lq.x < 1.0 && lq.z > -1.0 && lq.z < 1.0){
-        float h = terHeightLocal(lq.xz);
+        float h = terHeightLocal(uObjTerLayer[ti], lq.xz);
         if(h >= 0.0){
           float dy = lq.y - h;
           if(dy < 0.0) return 0.0;
@@ -386,22 +408,23 @@ vec3 fogMix(vec3 col, vec3 rd, float t){
   return mix(col, skyColor(horizontal), f);
 }
 
-vec3 gradientColor(float h){
-  if(uTerGradN <= 0) return vec3(0.5);
-  vec3 c = uTerGradCol[0];
+vec3 gradientColor(int layer, float h){
+  if(layer < 0 || uTerGradNArr[layer] <= 0) return vec3(0.5);
+  int base = layer * MAXGRAD;
+  vec3 c = uTerGradCol[base];
   for(int i = 1; i < MAXGRAD; i++){
-    if(i >= uTerGradN) break;
-    float a0 = uTerGradAt[i - 1], a1 = uTerGradAt[i];
+    if(i >= uTerGradNArr[layer]) break;
+    float a0 = uTerGradAt[base + i - 1], a1 = uTerGradAt[base + i];
     float f = smoothstep(a0, max(a1, a0 + 0.0001), h);
-    c = mix(c, uTerGradCol[i], f);
+    c = mix(c, uTerGradCol[base + i], f);
   }
   return c;
 }
-vec3 terrainAlbedo(vec3 lp, vec3 ln){
+vec3 terrainAlbedo(int layer, vec3 lp, vec3 ln){
   float h = clamp(lp.y, 0.0, 1.0);
-  vec3 c = gradientColor(h);
+  vec3 c = gradientColor(layer, h);
   float slope = 1.0 - clamp(ln.y, 0.0, 1.0);
-  c = mix(c, uTerSlopeCol, smoothstep(0.32, 0.72, slope));
+  if(layer >= 0) c = mix(c, uTerSlopeCol[layer], smoothstep(0.32, 0.72, slope));
   float v = 0.82 + 0.36*fbm2(lp.xz*17.0);
   return c * v;
 }
@@ -521,9 +544,10 @@ vec3 tracePath(vec3 ro, vec3 rd0){
     float texLod = clamp(log2(max(t, 0.25)*1.6), 0.0, 6.0);
     if(kind == 2){
       vec3 lp = uObjInvRot[obj] * (p - uObjPos[obj]) / uObjScale[obj];
-      vec3 ln = terNormalLocal(lp.xz);
+      int layer = uObjTerLayer[obj];
+      vec3 ln = terNormalLocal(layer, lp.xz);
       n = normalize(uObjRot[obj] * (ln / uObjScale[obj]));
-      albedo = terrainAlbedo(lp, ln);
+      albedo = terrainAlbedo(layer, lp, ln);
       if(uObjTex[obj].x > -0.5){
         vec4 tt = sampleObjectTexture(obj, lp, ln, texLod);
         albedo = mix(albedo, tt.rgb, uObjTex[obj].w);
@@ -611,6 +635,16 @@ void main(){
   vec3 ro = uCamPos, rd;
   if(uProjMode == 0){
     rd = normalize(uCamFwd + uCamRight*uv.x*2.0*uTanFov + uCamUp*uv.y*2.0*uTanFov);
+    if(uDofAperture > 0.001){
+      // thin-lens DOF: jitter origin on the lens disc (per pixel+sample,
+      // so progressive accumulation converges), re-aim at focal plane.
+      float ang = hash12(gl_FragCoord.xy + vec2(float(uSample)*17.13, float(uSample)*9.71)) * 6.2831853;
+      float rad = sqrt(hash12(gl_FragCoord.yx + vec2(float(uSample)*3.71, 1.37))) * uDofAperture * 0.14;
+      vec2 lens = vec2(cos(ang), sin(ang)) * rad;
+      vec3 focal = ro + rd * uDofFocus;
+      ro += uCamRight*lens.x + uCamUp*lens.y;
+      rd = normalize(focal - ro);
+    }
   } else if(uProjMode == 1){
     float yaw = atan(uCamFwd.x, uCamFwd.z);
     float pitch = asin(clamp(uCamFwd.y, -1.0, 1.0));
@@ -731,14 +765,14 @@ export class BryceRenderer {
     this.uniforms = {};
     for (const name of [
       'uRes', 'uJitter', 'uSample', 'uPrev', 'uCamPos', 'uCamRight', 'uCamUp', 'uCamFwd',
-      'uTanFov', 'uAspect', 'uOrthoSize', 'uProjMode',
+      'uTanFov', 'uAspect', 'uOrthoSize', 'uProjMode', 'uDofFocus', 'uDofAperture',
       'uSkyZenith', 'uSkyHorizon', 'uSkyGround', 'uSunDir', 'uSunColor', 'uHazeColor', 'uCloudColor',
       'uMoonDir', 'uMoonColor', 'uSunSize', 'uMoonSize', 'uHazeDensity', 'uFogDensity', 'uCloudCover', 'uCloudSpeed', 'uStars', 'uTime',
       'uNumObj', 'uNumLight', 'uObjType', 'uObjOp', 'uObjPos', 'uObjInvRot', 'uObjRot', 'uObjScale',
       'uObjCol', 'uObjMat1', 'uObjMat2', 'uObjEmis', 'uObjFlags', 'uObjTex', 'uTexArray',
       'uLightPos', 'uLightCol',
-      'uTerIdx', 'uWaterIdx', 'uTerSize', 'uTerrainMap',
-      'uTerGradN', 'uTerGradAt', 'uTerGradCol', 'uTerSlopeCol',
+      'uWaterIdx', 'uObjTerLayer', 'uTerrainMaps',
+      'uTerSizeArr', 'uTerGradNArr', 'uTerGradAt', 'uTerGradCol', 'uTerSlopeCol',
     ]) {
       this.uniforms[name] = gl.getUniformLocation(this.trace, name) || gl.getUniformLocation(this.trace, name + '[0]');
     }
@@ -746,13 +780,17 @@ export class BryceRenderer {
       uTex: gl.getUniformLocation(this.disp, 'uTex'),
       uExposure: gl.getUniformLocation(this.disp, 'uExposure'),
     };
+    // heightmap texture array: MAX_TERRAINS layers, RG8 16-bit heights
     this.terTex = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, this.terTex);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, 1, 1, 0, gl.RG, gl.UNSIGNED_BYTE, new Uint8Array([128, 0]));
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.terTex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RG8, TER_LAYER_SIZE, TER_LAYER_SIZE,
+      MAX_TERRAINS, 0, gl.RG, gl.UNSIGNED_BYTE,
+      new Uint8Array(TER_LAYER_SIZE * TER_LAYER_SIZE * MAX_TERRAINS * 2));
     // image texture array: MAX_TEXTURES layers of TEX_SIZE^2, sRGB+alpha
     this.texArray = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
@@ -772,7 +810,7 @@ export class BryceRenderer {
     }
     this._texLayers = new Array(MAX_TEXTURES).fill(null); // {key} per layer
     this.onTexturesChanged = null; // app sets this to re-render after decode
-    this._terRef = null;
+    this._terLayers = new Array(MAX_TERRAINS).fill(null); // {bytes,size} per layer
     this._preview = null;
     this._off = null;
     this._read = null;
@@ -868,15 +906,49 @@ export class BryceRenderer {
     this._off.cur = 0;
   }
 
-  _uploadTerrain(map) {
-    if (!map || !map.bytes) return;
-    if (this._terRef === map.bytes && this._terSize === map.size) return;
+  /* Visible terrains in scene order, capped at the layer count. This
+     ordering is the contract _setScene uses for uObjTerLayer. */
+  _visibleTerrains(scene) {
+    return (scene.objects || [])
+      .filter((o) => o.visible !== false && o.type === OBJ.terrain)
+      .slice(0, MAX_TERRAINS);
+  }
+  _terrainMapOf(scene, o) {
+    if (o.terrain && o.terrain.bytes) return o.terrain;
+    return scene.terrainMap || null; // legacy scenes
+  }
+  _syncTerrainLayers(scene) {
     const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.terTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, map.size, map.size, 0, gl.RG, gl.UNSIGNED_BYTE, map.bytes);
-    this._terRef = map.bytes;
-    this._terSize = map.size;
+    const terrains = this._visibleTerrains(scene);
+    terrains.forEach((o, layer) => {
+      const map = this._terrainMapOf(scene, o);
+      if (!map || !map.bytes) return;
+      const prev = this._terLayers[layer];
+      if (prev && prev.bytes === map.bytes && prev.size === map.size) return;
+      const size = Math.min(map.size, TER_LAYER_SIZE);
+      const padded = new Uint8Array(TER_LAYER_SIZE * TER_LAYER_SIZE * 2);
+      if (map.size <= TER_LAYER_SIZE) {
+        for (let y = 0; y < map.size; y++) {
+          padded.set(map.bytes.subarray(y * map.size * 2, (y + 1) * map.size * 2),
+            y * TER_LAYER_SIZE * 2);
+        }
+      } else {
+        // oversized hostile/legacy map: nearest-neighbour downsample
+        for (let y = 0; y < TER_LAYER_SIZE; y++) {
+          const sy = Math.floor(y * map.size / TER_LAYER_SIZE);
+          for (let x = 0; x < TER_LAYER_SIZE; x++) {
+            const sx = Math.floor(x * map.size / TER_LAYER_SIZE);
+            const si = (sy * map.size + sx) * 2, di = (y * TER_LAYER_SIZE + x) * 2;
+            padded[di] = map.bytes[si]; padded[di + 1] = map.bytes[si + 1];
+          }
+        }
+      }
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.terTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer,
+        TER_LAYER_SIZE, TER_LAYER_SIZE, 1, gl.RG, gl.UNSIGNED_BYTE, padded);
+      this._terLayers[layer] = { bytes: map.bytes, size };
+    });
   }
 
   /* Decode scene.textures (data URLs) into texture-array layers, by index.
@@ -930,6 +1002,9 @@ export class BryceRenderer {
     gl.uniform1f(u.uAspect, aspect);
     gl.uniform1f(u.uOrthoSize, b.tanFov * cam.dist);
     gl.uniform1i(u.uProjMode, cam.mode | 0);
+    const dof = dofSettings(cam);
+    gl.uniform1f(u.uDofFocus, dof.focus);
+    gl.uniform1f(u.uDofAperture, dof.aperture);
 
     const sky = scene.sky;
     const zen = lin(sky.zenith), hor = lin(sky.horizon), gnd = lin(sky.ground);
@@ -968,7 +1043,8 @@ export class BryceRenderer {
     const otex = new Float32Array(MAXOBJ * 4);
     const texIndex = new Map((scene.textures || []).slice(0, MAX_TEXTURES).map((t, i) => [t.id, i]));
     const lpos = new Float32Array(MAXLIGHT * 3), lcol = new Float32Array(MAXLIGHT * 3);
-    let terIdx = -1, waterIdx = -1, nl = 0;
+    const terLayer = new Int32Array(MAXOBJ).fill(-1);
+    let waterIdx = -1, nl = 0, terCount = 0;
     for (let i = 0; i < n; i++) {
       const o = visible[i];
       types[i] = o.type;
@@ -989,7 +1065,7 @@ export class BryceRenderer {
       const layer = mat.texId && texIndex.has(mat.texId) ? texIndex.get(mat.texId) : -1;
       const mode = o.type === OBJ.picture ? TEX_MODE_ID.picture : (TEX_MODE_ID[mat.texMode] ?? 1);
       otex.set([layer, mode, mat.texScale ?? 1, mat.texMix ?? 1], i * 4);
-      if (o.type === OBJ.terrain) terIdx = i;
+      if (o.type === OBJ.terrain && terCount < MAX_TERRAINS) terLayer[i] = terCount++;
       if (o.type === OBJ.water) waterIdx = i;
       if (o.type === OBJ.light && nl < MAXLIGHT) {
         lpos.set(P, nl * 3);
@@ -1014,28 +1090,39 @@ export class BryceRenderer {
     gl.uniform4fv(u.uObjTex, otex);
     gl.uniform3fv(u.uLightPos, lpos);
     gl.uniform3fv(u.uLightCol, lcol);
-    gl.uniform1i(u.uTerIdx, terIdx);
+    gl.uniform1iv(u.uObjTerLayer, terLayer);
     gl.uniform1i(u.uWaterIdx, waterIdx);
-    gl.uniform1i(u.uTerSize, scene.terrainMap ? scene.terrainMap.size : 1);
-    const grad = (scene.terrainGradient && scene.terrainGradient.length >= 2)
-      ? scene.terrainGradient.slice(0, MAX_GRADIENT_STOPS)
-      : [{ at: 0, color: scene.terrainColors.low },
-         { at: 0.45, color: scene.terrainColors.mid },
-         { at: 1, color: scene.terrainColors.high }];
-    const gradAt = new Float32Array(MAX_GRADIENT_STOPS);
-    const gradCol = new Float32Array(MAX_GRADIENT_STOPS * 3);
-    grad.forEach((st, i) => {
-      gradAt[i] = st.at;
-      gradCol.set(lin(st.color), i * 3);
+    const terSizes = new Int32Array(MAX_TERRAINS).fill(1);
+    const gradNs = new Int32Array(MAX_TERRAINS);
+    const gradAt = new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS);
+    const gradCol = new Float32Array(MAX_TERRAINS * MAX_GRADIENT_STOPS * 3);
+    const slopeCol = new Float32Array(MAX_TERRAINS * 3);
+    this._visibleTerrains(scene).forEach((o, layer) => {
+      const map = this._terrainMapOf(scene, o);
+      terSizes[layer] = map ? Math.min(map.size, TER_LAYER_SIZE) : 1;
+      const rawGrad = (o.terrain && o.terrain.gradient) || scene.terrainGradient;
+      const grad = (rawGrad && rawGrad.length >= 2)
+        ? rawGrad.slice(0, MAX_GRADIENT_STOPS)
+        : [{ at: 0, color: scene.terrainColors.low },
+           { at: 0.45, color: scene.terrainColors.mid },
+           { at: 1, color: scene.terrainColors.high }];
+      gradNs[layer] = grad.length;
+      grad.forEach((st, i) => {
+        gradAt[layer * MAX_GRADIENT_STOPS + i] = st.at;
+        gradCol.set(lin(st.color), (layer * MAX_GRADIENT_STOPS + i) * 3);
+      });
+      const mid = grad[Math.floor(grad.length / 2)]?.color || scene.terrainColors.mid;
+      const midCol = lin(mid);
+      slopeCol.set(midCol.map((v, i) => v * 0.35 + [0.20, 0.17, 0.15][i] * 0.65), layer * 3);
     });
-    gl.uniform1i(u.uTerGradN, grad.length);
+    gl.uniform1iv(u.uTerSizeArr, terSizes);
+    gl.uniform1iv(u.uTerGradNArr, gradNs);
     gl.uniform1fv(u.uTerGradAt, gradAt);
     gl.uniform3fv(u.uTerGradCol, gradCol);
-    const midCol = lin(scene.terrainColors.mid);
-    gl.uniform3fv(u.uTerSlopeCol, midCol.map((v, i) => v * 0.35 + [0.20, 0.17, 0.15][i] * 0.65));
+    gl.uniform3fv(u.uTerSlopeCol, slopeCol);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.terTex);
-    gl.uniform1i(u.uTerrainMap, 0);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.terTex);
+    gl.uniform1i(u.uTerrainMaps, 0);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texArray);
     gl.uniform1i(u.uTexArray, 2);
@@ -1081,7 +1168,7 @@ export class BryceRenderer {
     const gl = this.gl;
     const w = this.canvas.width, h = this.canvas.height;
     this.ensurePreview(w, h);
-    this._uploadTerrain(scene.terrainMap);
+    this._syncTerrainLayers(scene);
     this._syncTextures(scene);
     const t = this._preview;
     const out = this._drawSample(scene, t, sampleIndex, jitter);
@@ -1092,7 +1179,7 @@ export class BryceRenderer {
   offscreenSample(scene, sampleIndex, jitter = [0, 0]) {
     const gl = this.gl;
     if (!this._off) throw new Error('beginOffscreen first');
-    this._uploadTerrain(scene.terrainMap);
+    this._syncTerrainLayers(scene);
     this._syncTextures(scene);
     this._drawSample(scene, this._off, sampleIndex, jitter);
     gl.bindVertexArray(null);

@@ -94,6 +94,7 @@ test('legacy 8-bit scene files still load', () => {
   const size = 16;
   const bytes = new Uint8Array(size * size).fill(128);
   legacy.terrainMap = { size, bytes: Buffer.from(bytes).toString('base64') }; // no bits field
+  for (const o of legacy.objects) delete o.terrain; // pre-batch-3 files have no per-terrain map
   const back = deserializeScene(JSON.stringify(legacy));
   assert.equal(back.terrainMap.size, size);
   assert.ok(Math.abs(back.terrainMap.data[0] - 128 / 255) < 1e-6);
@@ -104,7 +105,7 @@ test('sanitize survives hostile / broken scene files', () => {
   const junk = {
     objects: [
       { kind: 'sphere', pos: [0, 'x', null], scale: [0, -1, 99], mat: { color: [2, -1, 'a'], diffuse: 9 } },
-      { kind: 'terrain' }, { kind: 'terrain' }, // duplicate terrain dropped
+      { kind: 'terrain' }, { kind: 'terrain' }, // batch 3: second terrain kept (cap 4)
       { kind: 'water' }, { kind: 'water' },
       { nope: true }, null, 'string',
       ...Array.from({ length: 40 }, () => ({ kind: 'box' })),
@@ -117,7 +118,7 @@ test('sanitize survives hostile / broken scene files', () => {
   const s = sanitizeScene(junk);
   assert.ok(s.objects.length <= MAX_OBJECTS);
   assert.ok(s.truncatedObjects > 0);
-  assert.equal(s.objects.filter((o) => o.type === OBJ.terrain).length, 1);
+  assert.equal(s.objects.filter((o) => o.type === OBJ.terrain).length, 2); // batch 3 multi-terrain
   assert.equal(s.objects.filter((o) => o.type === OBJ.water).length, 1);
   for (const o of s.objects) {
     assert.ok(o.pos.every(Number.isFinite));

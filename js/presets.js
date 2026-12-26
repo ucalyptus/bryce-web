@@ -1,5 +1,5 @@
 // Scene data: object types, sky presets, material presets, default scene.
-import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js';
+import { generateTerrain, sampleBilinear, toBytes16, mulberry32 } from './terrain.js?v=3';
 
 export function hex(h) {
   const s = h.replace('#', '');
@@ -200,15 +200,45 @@ export function gradientFromPreset(name) {
   return p ? p.map(([at, c]) => ({ at, color: hex(c) })) : null;
 }
 
-export function terrainHeightAt(scene, x, z) {
-  const t = scene.objects.find((o) => o.type === OBJ.terrain);
-  if (!t || !t.scale[0] || !t.scale[2]) return 0;
+/* Multiple terrains (batch 3): every terrain object carries its own
+   heightmap + elevation gradient in o.terrain {size,data,bytes,gradient}.
+   scene.terrainMap / scene.terrainGradient remain as legacy mirrors of
+   the FIRST terrain so older scene files and code paths keep working. */
+export function makeTerrainData({ size = 128, preset = 'hills', seed = 7, octaves = 5, gradient = null } = {}) {
+  const data = generateTerrain({ size, preset, seed, octaves });
+  return {
+    size, data, bytes: toBytes16(data),
+    gradient: gradient ? structuredClone(gradient)
+      : makeGradient(hex('#94895a'), hex('#5b4b38'), hex('#eef0f4')),
+  };
+}
+export function terrainDataOf(scene, t) {
+  if (t && t.terrain && t.terrain.data) return t.terrain;
+  if (scene && scene.terrainMap) {
+    return { ...scene.terrainMap, gradient: scene.terrainGradient };
+  }
+  return null;
+}
+export function terrainHeightAtObject(scene, t, x, z) {
+  if (!t || !t.scale[0] || !t.scale[2]) return null;
+  const map = terrainDataOf(scene, t);
+  if (!map || !map.data) return null;
   // terrain rotation is usually 0; approximate for rotated objects
   const dx = (x - t.pos[0]) / t.scale[0];
   const dz = (z - t.pos[2]) / t.scale[2];
-  if (dx < -1 || dx > 1 || dz < -1 || dz > 1) return 0;
-  const h = sampleBilinear(scene.terrainMap.data, scene.terrainMap.size, scene.terrainMap.size, dx * 0.5 + 0.5, dz * 0.5 + 0.5);
+  if (dx < -1 || dx > 1 || dz < -1 || dz > 1) return null;
+  const h = sampleBilinear(map.data, map.size, map.size, dx * 0.5 + 0.5, dz * 0.5 + 0.5);
   return t.pos[1] + h * t.scale[1];
+}
+export function terrainHeightAt(scene, x, z) {
+  // Highest terrain surface at (x,z) across all terrains; 0 if none.
+  let best = null;
+  for (const t of scene.objects) {
+    if (t.type !== OBJ.terrain) continue;
+    const h = terrainHeightAtObject(scene, t, x, z);
+    if (h !== null && (best === null || h > best)) best = h;
+  }
+  return best === null ? 0 : best;
 }
 
 let idSeq = 1;
@@ -226,6 +256,17 @@ export function makeObject(scene, kind, opts = {}) {
   };
   if (opts.pos) o.pos = [...opts.pos];
   if (opts.name) o.name = opts.name;
+  if (kind === 'terrain') {
+    if (opts.terrain) o.terrain = opts.terrain;
+    else if (scene.terrainMap && !scene.objects.some((p) => p.type === OBJ.terrain)) {
+      // first terrain shares the legacy scene map/gradient objects
+      o.terrain = { size: scene.terrainMap.size, data: scene.terrainMap.data,
+        bytes: scene.terrainMap.bytes, gradient: scene.terrainGradient };
+    } else {
+      const n = scene.objects.filter((p) => p.type === OBJ.terrain).length;
+      o.terrain = makeTerrainData({ preset: ['hills', 'mountains', 'dunes', 'canyon'][n % 4], seed: 31 + n * 17 });
+    }
+  }
   return o;
 }
 
@@ -235,7 +276,7 @@ export function makeDefaultScene() {
   const scene = {
     version: 1,
     doc: { width: 640, height: 480 },
-    camera: { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
+    camera: { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0, dofFocus: 3.5, dofAperture: 0 },
     sky: skyFromPreset('Blue Skies'),
     terrainColors: { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') },
     terrainGradient: makeGradient(hex('#94895a'), hex('#5b4b38'), hex('#eef0f4')),
@@ -244,7 +285,7 @@ export function makeDefaultScene() {
     textures: [],
     cameraSlots: [],
     objects: [],
-    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
+    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {}, sky: [], materials: {} } },
   };
   idSeq = 1;
   // terrain
@@ -284,13 +325,13 @@ export function makeDefaultScene() {
    ===================================================================== */
 function baseScene({ sky = 'Blue Skies', preset = 'island', seed = 11, size = 128,
   terrainScale = [1.3, 0.42, 1.3], terrainY = 0, waterY = null,
-  camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
+  camera = { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0, dofFocus: 3.5, dofAperture: 0 },
   terrainColors = { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') } } = {}) {
   const data = generateTerrain({ size, preset, seed, octaves: 5 });
   const scene = {
     version: 1,
     doc: { width: 640, height: 480 },
-    camera: structuredClone(camera),
+    camera: { dofFocus: 3.5, dofAperture: 0, ...structuredClone(camera) },
     sky: skyFromPreset(sky),
     terrainColors: structuredClone(terrainColors),
     terrainGradient: makeGradient(terrainColors.low, terrainColors.mid, terrainColors.high),
@@ -299,7 +340,7 @@ function baseScene({ sky = 'Blue Skies', preset = 'island', seed = 11, size = 12
     textures: [],
     cameraSlots: [],
     objects: [],
-    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
+    anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {}, sky: [], materials: {} } },
   };
   const ter = makeObject(scene, 'terrain', { name: 'Terrain', pos: [0, terrainY, 0] });
   ter.scale = [...terrainScale];
@@ -402,6 +443,8 @@ export function makeSurpriseScene(seed = Math.floor(Math.random() * 1e9)) {
   const data = generateTerrain({ size, preset: presets[Math.floor(rand() * presets.length)],
     seed: 1 + Math.floor(rand() * 999), octaves: 5 });
   s.terrainMap = { size, data, bytes: toBytes16(data) };
+  const ter0 = s.objects.find((o) => o.type === OBJ.terrain);
+  if (ter0) ter0.terrain = { ...s.terrainMap, gradient: s.terrainGradient };
   s.sky = skyFromPreset(SKY_PRESETS[Math.floor(rand() * SKY_PRESETS.length)].name);
   s.camera.lon = -55 + rand() * 70;
   s.camera.lat = 7 + rand() * 16;

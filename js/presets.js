@@ -16,6 +16,7 @@ export function rgbCss(c, a = 1) {
 export const OBJ = {
   sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
   rock: 6, tree: 7, plane: 8, disc: 9, light: 10, terrain: 11, water: 12,
+  picture: 13,
 };
 export const KIND_BY_TYPE = Object.fromEntries(Object.entries(OBJ).map(([k, v]) => [v, k]));
 
@@ -33,13 +34,17 @@ export const KIND_INFO = {
   light: { label: 'Light', icon: '☀', scale: [0.12, 0.12, 0.12], mat: 'Light' },
   terrain: { label: 'Terrain', icon: '⛰', scale: [1.3, 0.42, 1.3], mat: 'Terrain' },
   water: { label: 'Water', icon: '≈', scale: [1, 1, 1], mat: 'Water' },
+  picture: { label: 'Picture', icon: '🖼', scale: [0.55, 0.42, 0.42], mat: 'Picture' },
 };
 
 const MBASE = {
   diffuse: 0.85, ambient: 0.25, specular: 0.2, metallic: 0, reflection: 0.05,
   transparency: 0, ior: 1.5, bump: 0, emissive: [0, 0, 0], emissiveIntensity: 0,
   lightIntensity: 1.4, color: hex('#bfbfbf'),
+  texId: null, texMode: 'box', texScale: 1, texMix: 1,
 };
+
+export const TEX_MODES = ['planar', 'box', 'spherical', 'cylindrical'];
 
 export const MATERIAL_PRESETS = {
   'Default': { ...MBASE },
@@ -61,6 +66,7 @@ export const MATERIAL_PRESETS = {
   'Tree': { ...MBASE, color: hex('#2f5a23'), diffuse: 0.9, ambient: 0.28, specular: 0.06, bump: 0.3 },
   'Terrain': { ...MBASE, color: hex('#5c4c3a'), diffuse: 0.95, ambient: 0.34, specular: 0.08, bump: 0.12 },
   'Light': { ...MBASE, color: hex('#fff2d8'), diffuse: 0.2, ambient: 0.1, specular: 0, emissive: hex('#fff2d8'), emissiveIntensity: 1.6, lightIntensity: 1.5 },
+  'Picture': { ...MBASE, color: hex('#ffffff'), diffuse: 0.9, ambient: 0.55, specular: 0.05, reflection: 0 },
 };
 
 export function materialFromPreset(name, overrides = {}) {
@@ -156,6 +162,44 @@ export function skyFromPreset(name) {
   return structuredClone(p);
 }
 
+/* Terrain elevation colour gradient: sorted stops [{at:0..1, color:[r,g,b]}].
+   terrainColors {low,mid,high} is kept in sync for older scene files. */
+export function makeGradient(low, mid, high) {
+  return [
+    { at: 0, color: [...low] },
+    { at: 0.38, color: [...mid] },
+    { at: 0.78, color: [...high] },
+    { at: 1, color: [...high] },
+  ];
+}
+export function gradientColorAt(stops, h) {
+  const t = Math.max(0, Math.min(1, h));
+  if (!stops || !stops.length) return [0.5, 0.5, 0.5];
+  if (t <= stops[0].at) return [...stops[0].color];
+  for (let i = 1; i < stops.length; i++) {
+    if (t <= stops[i].at) {
+      const a = stops[i - 1], b = stops[i];
+      const span = Math.max(1e-6, b.at - a.at);
+      let f = (t - a.at) / span;
+      f = f * f * (3 - 2 * f); // smoothstep, mirrors the shader
+      return [0, 1, 2].map((k) => a.color[k] + (b.color[k] - a.color[k]) * f);
+    }
+  }
+  return [...stops[stops.length - 1].color];
+}
+export const TERRAIN_GRADIENT_PRESETS = {
+  'Alpine': [[0, '#94895a'], [0.3, '#5b7a3a'], [0.55, '#5b4b38'], [0.8, '#9a948c'], [1, '#eef0f4']],
+  'Desert': [[0, '#c7a06a'], [0.4, '#a05a34'], [0.7, '#7c4023'], [1, '#e0c098']],
+  'Alien': [[0, '#1d3324'], [0.35, '#3f7a4a'], [0.65, '#9fdc9e'], [1, '#eaffea']],
+  'Volcanic': [[0, '#1c1a1c'], [0.45, '#4a3430'], [0.75, '#c93d0e'], [1, '#ffb03a']],
+  'Psychedelic': [[0, '#4a2a5e'], [0.4, '#b03a7e'], [0.7, '#ff7ab0'], [1, '#ffe0f0']],
+  'Arctic': [[0, '#7a8a9a'], [0.4, '#b8c8d8'], [0.75, '#e8f0f8'], [1, '#ffffff']],
+};
+export function gradientFromPreset(name) {
+  const p = TERRAIN_GRADIENT_PRESETS[name];
+  return p ? p.map(([at, c]) => ({ at, color: hex(c) })) : null;
+}
+
 export function terrainHeightAt(scene, x, z) {
   const t = scene.objects.find((o) => o.type === OBJ.terrain);
   if (!t || !t.scale[0] || !t.scale[2]) return 0;
@@ -177,7 +221,8 @@ export function makeObject(scene, kind, opts = {}) {
   const mat = materialFromPreset(info.mat);
   const o = {
     id: newId(kind), kind, type, name: kind[0].toUpperCase() + kind.slice(1) + ' ' + scene.objects.length,
-    pos: [0, 0, 0], rot: [0, 0, 0], scale, op: 0, mat, visible: true, castShadow: true,
+    pos: [0, 0, 0], rot: [0, 0, 0], scale, op: 0, mat, visible: true,
+    castShadow: kind !== 'picture', // alpha cutout would cast a rectangle
   };
   if (opts.pos) o.pos = [...opts.pos];
   if (opts.name) o.name = opts.name;
@@ -193,8 +238,11 @@ export function makeDefaultScene() {
     camera: { lon: -35, lat: 17, dist: 3.5, target: [0, 0.16, 0], fov: 42, roll: 0, mode: 0 },
     sky: skyFromPreset('Blue Skies'),
     terrainColors: { low: hex('#94895a'), mid: hex('#5b4b38'), high: hex('#eef0f4') },
+    terrainGradient: makeGradient(hex('#94895a'), hex('#5b4b38'), hex('#eef0f4')),
     terrainMap: { size, data, bytes: toBytes16(data) },
     exposure: 1.3,
+    textures: [],
+    cameraSlots: [],
     objects: [],
     anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
   };
@@ -245,8 +293,11 @@ function baseScene({ sky = 'Blue Skies', preset = 'island', seed = 11, size = 12
     camera: structuredClone(camera),
     sky: skyFromPreset(sky),
     terrainColors: structuredClone(terrainColors),
+    terrainGradient: makeGradient(terrainColors.low, terrainColors.mid, terrainColors.high),
     terrainMap: { size, data, bytes: toBytes16(data) },
     exposure: 1.3,
+    textures: [],
+    cameraSlots: [],
     objects: [],
     anim: { fps: 12, frames: 60, frame: 0, playing: false, tracks: { camera: [], objects: {} } },
   };

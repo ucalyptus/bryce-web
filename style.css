@@ -252,3 +252,22 @@ button:disabled { opacity: .45; cursor: default; }
   .tile { height: 50px; }
   input[type=range] { height: 22px; }
 }
+
+/* ---------- batch 2: contrast, labels, gradient/texture widgets ---------- */
+.menu-drop { color: #111; font-weight: normal; }
+.menu-drop div span:last-child { color: #3a382f; }
+.menu-drop div:hover span:last-child { color: #e8e4d8; }
+.tile { height: auto; min-height: 46px; padding: 3px 1px; }
+.tile span:last-child { line-height: 1.15; overflow-wrap: anywhere; }
+.tile.demo { min-height: 52px; }
+.grad-bar {
+  height: 18px; border: 2px solid; border-color: #555 #fff #fff #555;
+}
+.grad-stop { flex-wrap: nowrap; }
+.grad-stop input[type=range] { flex: 1; min-width: 40px; }
+.grad-stop .val { width: 34px; text-align: right; background: #dbd8cf; border: 1px solid #8c8981; padding: 0 2px; font-size: 10px; }
+.tex-thumb {
+  width: 54px; height: 54px; object-fit: contain; flex: none;
+  border: 2px solid #333;
+  background: repeating-conic-gradient(#bbb 0% 25%, #888 0% 50%) 0 0 / 12px 12px;
+}

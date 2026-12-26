@@ -44,6 +44,9 @@ export function createPerfState() {
     benchmarked: false,
     timingSource: null,  // 'gpu' (timer query) | 'sync' (finish sample)
     targetMs: 16.7,      // interaction frame budget; phones get 33.3
+    recentFullMs: [],    // last few full-tier pass times (probe outcome)
+    recoveryBlockedUntil: 0, // timestamp; a failed probe backs off
+    probePrevScale: 0,   // autoScale before an in-flight recovery probe
   };
 }
 
@@ -69,6 +72,8 @@ export function notePassTime(perf, ms, source, opts = {}) {
   }
   perf.passes++;
   perf.sinceAdjust++;
+  perf.recentFullMs.push(capped);
+  if (perf.recentFullMs.length > 6) perf.recentFullMs.shift();
   // First samples weigh more so first-load calibration converges fast.
   const alpha = perf.passes <= 4 ? 0.5 : 0.08;
   perf.emaPassMs = perf.emaPassMs === 0 ? capped
@@ -111,6 +116,61 @@ export function adaptScale(perf, { targetMs = perf.targetMs || 16.7, interacting
   if (Math.abs(next - perf.autoScale) / perf.autoScale < 0.06) return perf.autoScale;
   perf.autoScale = next;
   perf.sinceAdjust = 0;
+  return perf.autoScale;
+}
+
+/* Idle upscale recovery (batch 8 bug fix). Batch-7 owner QA: after
+   keyboard orbit / drags the internal resolution stuck at 304x228,
+   then 270x202, forever. Root cause: adaptScale only scales up when
+   ema < 0.55x target (~9 ms), but at the degraded scale passes were
+   20 ms (ratio 1.2, inside the hold deadband), and at the spp cap no
+   new passes run at all, so nothing ever re-judged. The preview was
+   stable-degraded.
+   Fix: when Ready at idle, probe upward in <=1.12x steps whenever the
+   PREDICTED pass time at the next scale (cost ~ scale^2) fits the
+   idle budget (2.6x target, same threshold adaptScale uses to shrink
+   idle). Each probe re-renders and measures; noteRecoveryOutcome
+   reverts + backs off if real passes overshoot. Owner numbers:
+   20 ms at 304px -> steps predict 25/31/39 ms, stopping near the
+   original 434px instead of sticking at 304. */
+export function idleBudgetMs(perf) {
+  return (perf.targetMs || 16.7) * 2.6;
+}
+export function idleRecoveryPlan(perf, {
+  interacting = false, hidden = false, ready = true, auto = true, now = 0,
+} = {}) {
+  const hold = (reason) => ({ step: false, reason, nextScale: perf.autoScale, predictedMs: 0 });
+  if (!auto) return hold('manual');
+  if (interacting) return hold('interacting');
+  if (hidden) return hold('hidden');
+  if (!ready) return hold('refining');
+  if (perf.autoScale >= 0.999) return hold('ceiling');
+  if (!perf.emaPassMs || perf.passes < 3) return hold('no-data');
+  if (now && perf.recoveryBlockedUntil > now) return hold('backoff');
+  const stepF = Math.min(1.12, 1 / perf.autoScale);
+  const nextScale = clamp(perf.autoScale * stepF, 0.25, 1);
+  if (nextScale - perf.autoScale < 0.01) return hold('ceiling');
+  const predictedMs = perf.emaPassMs * stepF * stepF;
+  if (predictedMs > idleBudgetMs(perf)) return hold('no-headroom');
+  return { step: true, reason: 'probe', nextScale, predictedMs };
+}
+/* Judge a finished probe from the median of recent full-tier passes
+   (EMA alpha 0.08 is too slow to reflect the new scale). Overshoot
+   beyond 1.25x idle budget reverts to the pre-probe scale and backs
+   off for a minute; anything else keeps the step. Returns the scale
+   the app should apply (unchanged when keeping). */
+export function noteRecoveryOutcome(perf, now = 0) {
+  const prev = perf.probePrevScale;
+  perf.probePrevScale = 0;
+  if (!prev) return perf.autoScale;
+  const recent = perf.recentFullMs.slice(-4).sort((a, b) => a - b);
+  if (!recent.length) return perf.autoScale;
+  const median = recent[Math.floor(recent.length / 2)];
+  if (median > idleBudgetMs(perf) * 1.25) {
+    perf.autoScale = clamp(prev, 0.25, 1);
+    perf.recoveryBlockedUntil = (now || 0) + 60000;
+    perf.sinceAdjust = 0;
+  }
   return perf.autoScale;
 }
 

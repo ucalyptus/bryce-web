@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Browser recreation of MetaCreations Bryce 3D (1997) \u2014 terrains, sky, materials, WebGL 2 raytracer",
   "scripts": {
-    "test": "node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs tests/batch3.test.mjs tests/batch4.test.mjs tests/batch5.test.mjs tests/batch6.test.mjs tests/batch7.test.mjs",
+    "test": "node --test tests/scene.test.mjs tests/batch1.test.mjs tests/batch2.test.mjs tests/batch3.test.mjs tests/batch4.test.mjs tests/batch5.test.mjs tests/batch6.test.mjs tests/batch7.test.mjs tests/batch8.test.mjs",
     "serve": "python3 -m http.server 8899"
   }
 }

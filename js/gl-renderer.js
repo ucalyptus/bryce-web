@@ -1,6 +1,6 @@
 // WebGL2 progressive ray tracer for the Bryce-style scene.
 // One fullscreen pass accumulates one sample per call.
-import { createGpuTimer } from './perf.js?v=7';
+import { createGpuTimer } from './perf.js?v=8';
 
 export const OBJ = {
   sphere: 0, box: 1, cylinder: 2, cone: 3, torus: 4, pyramid: 5,
@@ -73,16 +73,40 @@ export function foamAmount(depth, amount, noise = 0.5, lap = 0.5) {
    threshold 0.75) beyond almost all of the fbm field: invisible. */
 export function upperCloudAlpha(field, cover) {
   if (clamp01(cover) <= 0.001) return 0; // shader gate: uCloudLayer2 > 0.001
-  const th = 0.78 - clamp01(cover) * 0.48;
-  return smoothstepJS(th, th + 0.16, field) * 0.72;
+  // Batch 8: owner QA still saw no distinct deck at batch-7 values
+  // (th 0.78-cover*0.48, alpha 0.72). Lower threshold + alpha 0.8 +
+  // darker shaded colour in shader so the deck separates from sky.
+  const th = 0.70 - clamp01(cover) * 0.42;
+  return smoothstepJS(th, th + 0.14, field) * 0.8;
 }
-/* Forward-scattering phase for god rays: modest glow looking away
-   from the sun, strong shafts looking toward it. */
+/* Forward-scattering phase for god rays (batch 8 rework). Batch 7
+   used 0.16 + pow(dot,6)*1.5 with a hard clamp at 1.2: owner QA saw
+   a single saturated vertical pillar through frame centre, not
+   fanned shafts. Broader phase (pow3), lower peak, and the shader
+   soft-clamps the total, so brightness falls off gradually with
+   angle and cloud-gap modulation can carve separate shafts. */
 export function beamPhase(sunDot) {
-  return 0.16 + Math.pow(clamp01(sunDot), 6) * 1.5;
+  const d = Math.max(0, Math.min(1, Number(sunDot) || 0));
+  return 0.22 + Math.pow(d, 3) * 0.85;
+}
+/* Shaft visibility from cloud coverage along the sun direction:
+   gaps transmit, decks block. Batch 7 gap = 1-cov*0.88 with sparse
+   coverage meant near-uniform transmission (the pillar). Contrast
+   curve makes gaps/decks differ enough to fan. */
+export function beamGap(coverage) {
+  const cov = clamp01(coverage);
+  return Math.pow(1 - cov, 1.6) * 0.92 + 0.04;
+}
+/* Soft clamp for total beam contribution: saturates smoothly
+   instead of clipping to a white column. */
+export function beamSoftClamp(x) {
+  const v = Math.max(0, Number(x) || 0);
+  return v / (1 + v * 0.85);
 }
 export function cloudShadowFactor(coverage, strength) {
-  return 1 - clamp01(coverage) * clamp01(strength) * 0.8;
+  // Batch 8: batch-7 max darkening at Sunset (strength 0.38) was
+  // 30% at full coverage and coverage was sparse — pattern invisible.
+  return 1 - Math.pow(clamp01(coverage), 0.8) * clamp01(strength) * 0.95;
 }
 /* Render-region rectangle (percentages of the full frame, top-left
    origin as users see it) -> pixel rect + GL fragcoord offset
@@ -238,21 +262,21 @@ float projectedCloudCoverage(vec3 p){
   if(uCloudCover > 0.001){
     vec2 uv = q.xz*0.85 + vec2(4.2, 1.3)
       + vec2(uTime*uCloudSpeed*0.03, uTime*uCloudSpeed*0.011);
-    float th = 0.80 - uCloudCover*0.46;
-    cov = smoothstep(th, th + 0.22, fbm2n(uv, oct));
+    float th = 0.73 - uCloudCover*0.46;
+    cov = smoothstep(th, th + 0.18, fbm2n(uv, oct));
   }
   if(uCloudLayer2 > 0.001){
     vec2 uv2 = q.xz*1.55 + vec2(9.7, 5.2)
       + vec2(-uTime*uCloudSpeed*0.017, uTime*uCloudSpeed*0.006);
-    float th2 = 0.78 - uCloudLayer2*0.48;
-    float cov2 = smoothstep(th2, th2 + 0.16, fbm2n(uv2, uQualityTier == 0 ? 1 : 2)) * 0.85;
+    float th2 = 0.70 - uCloudLayer2*0.42;
+    float cov2 = smoothstep(th2, th2 + 0.14, fbm2n(uv2, uQualityTier == 0 ? 1 : 2)) * 0.9;
     cov = 1.0 - (1.0 - cov) * (1.0 - cov2);
   }
   return clamp(cov, 0.0, 1.0);
 }
 float cloudShadowFactor(vec3 p){
   if(uCloudShadow <= 0.001) return 1.0;
-  return 1.0 - uCloudShadow * projectedCloudCoverage(p) * 0.8;
+  return 1.0 - uCloudShadow * pow(projectedCloudCoverage(p), 0.8) * 0.95;
 }
 float noise3(vec3 p){
   vec3 i = floor(p), f = fract(p); vec3 u = f*f*(3.0-2.0*f);
@@ -473,15 +497,15 @@ vec3 skyColor(vec3 rd){
     // beyond almost all of the fbm field at default cover, alpha was
     // 0.55, and the colour was mostly zenith — QA saw no deck at all.
     // Lower threshold, larger features, shaded cloud colour, 0.72 alpha.
-    vec2 cuv2 = rd.xz/(y + 0.28)*2.6 + vec2(9.7, 5.2)
+    vec2 cuv2 = rd.xz/(y + 0.28)*1.9 + vec2(9.7, 5.2)
       + vec2(-uTime*uCloudSpeed*0.017, uTime*uCloudSpeed*0.006);
     float c2 = uQualityTier == 0 ? noise2(cuv2*1.3) : fbm2(cuv2);
-    float th2 = 0.78 - uCloudLayer2*0.48;
-    float cov2 = smoothstep(th2, th2 + 0.16, c2);
-    vec3 ccol2 = mix(uCloudColor*0.72, uCloudColor*1.08, smoothstep(0.3, 0.9, c2));
-    ccol2 = mix(ccol2, uSkyZenith, 0.18);
+    float th2 = 0.70 - uCloudLayer2*0.42;
+    float cov2 = smoothstep(th2, th2 + 0.14, c2);
+    vec3 ccol2 = mix(uCloudColor*0.52, uCloudColor*1.05, smoothstep(0.3, 0.9, c2));
+    ccol2 = mix(ccol2, uSkyZenith, 0.10);
     ccol2 += uSunColor * pow(sd, 8.0) * 0.3;
-    col = mix(col, ccol2, cov2 * 0.72 * clamp(y*5.0, 0.0, 1.0));
+    col = mix(col, ccol2, cov2 * 0.8 * clamp(y*3.5, 0.0, 1.0));
   }
   return col;
 }
@@ -695,13 +719,17 @@ vec3 lightSurface(vec3 p, vec3 n, vec3 rd, vec3 albedo, vec4 m1, vec4 m2, vec3 e
   return col;
 }
 
-/* Volumetric light beams / god rays (batch 7): march the primary ray,
-   accumulating sun light scattered by mist where the cloud decks have
-   gaps along the sun direction and terrain does not block the sample.
-   12 steps full tier, 5 while interacting; per-sample jitter so
-   progressive accumulation smooths the steps. Object occlusion is
-   approximated by terrain only (full shadow rays per step would blow
-   the interaction budget). Returns a scalar multiplier for uSunColor. */
+/* Volumetric light beams / god rays (batch 7, reworked batch 8).
+   Batch-7 owner QA: a single saturated vertical pillar through frame
+   centre, not fanned shafts. Causes: phase pow(dot,6) too peaked,
+   gap = 1-cov*0.88 almost flat because projected coverage was
+   sparse, march integral clamped hard at 1.2, no distance falloff.
+   Batch 8: broader pow3 phase, contrast gap curve pow(1-cov,1.6),
+   denser projected coverage, exponential distance falloff, sun-
+   elevation gate (beams are a low-sun effect), soft clamp. JS
+   mirrors: beamPhase / beamGap / beamSoftClamp. 12 steps full tier,
+   5 interacting; terrain occlusion only (object shadow rays per
+   step would blow the interaction budget). */
 float volumetricBeams(vec3 ro, vec3 rd, float tmax){
   if(uBeamStrength <= 0.001 || uSunDir.y < -0.02) return 0.0;
   float tEnd = min(tmax, 14.0);
@@ -709,21 +737,26 @@ float volumetricBeams(vec3 ro, vec3 rd, float tmax){
   int steps = uQualityTier == 0 ? 5 : 12;
   float dt = (tEnd - 0.1) / float(steps);
   float jitter = hash12(gl_FragCoord.xy + vec2(float(uSample)*7.31, 3.17));
-  float phase = 0.16 + pow(max(dot(rd, uSunDir), 0.0), 6.0) * 1.5;
+  float sunDot = max(dot(rd, uSunDir), 0.0);
+  float phase = 0.22 + pow(sunDot, 3.0) * 0.85;
+  float elevGate = clamp(1.25 - uSunDir.y * 1.7, 0.12, 1.0);
   float mist = 0.3 + 0.7 * clamp(uHazeDensity + uFogDensity*0.5, 0.0, 1.0);
-  float shaft = mix(0.35, 1.0, clamp(uCloudCover + uCloudLayer2, 0.0, 1.0));
+  float shaft = mix(0.3, 1.0, clamp(uCloudCover + uCloudLayer2, 0.0, 1.0));
   float sum = 0.0;
   for(int i = 0; i < 12; i++){
     if(i >= steps) break;
-    vec3 p = ro + rd * (0.1 + (float(i) + jitter) * dt);
+    float t = 0.1 + (float(i) + jitter) * dt;
+    vec3 p = ro + rd * t;
     float bed = terrainBedAt(p.xz);
     if(bed > -1e4 && p.y < bed + 0.02) continue;
     float heightFade = exp(-max(p.y, 0.0) * (1.35 - uBeamDensity*0.9));
-    float gap = 1.0 - projectedCloudCoverage(p) * 0.88;
-    sum += heightFade * mist * gap * shaft * dt;
+    float distFade = exp(-t * 0.09);
+    float gap = pow(1.0 - projectedCloudCoverage(p), 1.6) * 0.92 + 0.04;
+    sum += heightFade * distFade * mist * gap * shaft * dt;
   }
   float densityF = 0.35 + 0.65 * uBeamDensity;
-  return clamp(uBeamStrength * densityF * phase * sum * 0.16, 0.0, 1.2);
+  float raw = uBeamStrength * densityF * phase * elevGate * sum * 0.22;
+  return raw / (1.0 + raw * 0.85);
 }
 
 // Primary ray + up to two reflection bounces, or refraction through

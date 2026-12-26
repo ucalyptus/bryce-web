@@ -1,35 +1,36 @@
 import {
   generateTerrain, blur, sharpen, erode, invert, addNoise, quantize, normalize,
   applyBrush, sampleBilinear, toBytes16, resizeHeightmap, clamp01, TERRAIN_PRESETS,
-} from './terrain.js?v=7';
+} from './terrain.js?v=8';
 import {
   OBJ, KIND_BY_TYPE, KIND_INFO, MATERIAL_PRESETS, SKY_PRESETS, materialFromPreset,
   skyFromPreset, makeDefaultScene, makeObject, terrainHeightAt, terrainHeightAtObject,
   hex, rgbToHex, rgbCss,
   DEMO_SCENES, makeDemoScene, makeSurpriseScene, TEX_MODES,
   TERRAIN_GRADIENT_PRESETS, gradientFromPreset, gradientColorAt,
-} from './presets.js?v=7';
+} from './presets.js?v=8';
 import {
   BryceRenderer, cameraBasis, objectPoint, haltonJitter, rayFromCamera, projectPointMode,
   orbitDegreesPerPixel, clampLat, regionRect,
-} from './gl-renderer.js?v=7';
+} from './gl-renderer.js?v=8';
 import {
   serializeScene, deserializeScene, encodeSceneForUrl, decodeSceneFromUrl,
   MAX_OBJECTS, MAX_LIGHTS, MAX_TEXTURES, MAX_TEXTURE_CHARS, MAX_GRADIENT_STOPS,
   MAX_CAMERA_SLOTS, MAX_TERRAINS, sanitizeSky, zipStore,
-} from './scene-io.js?v=7';
+} from './scene-io.js?v=8';
 import {
   createPerfState, notePassTime, adaptScale, interactionCaps,
   beginInteraction, endInteraction, isInteracting,
   calibrateFromBenchmark, sanitizePerfSettings, formatPerfMeter,
-} from './perf.js?v=7';
+  idleRecoveryPlan, noteRecoveryOutcome,
+} from './perf.js?v=8';
 
 const $ = (id) => document.getElementById(id);
 const NOLOOP = new URLSearchParams(location.search).has('norender');
 const NOGL = new URLSearchParams(location.search).has('nogl');
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-export const BUILD_LABEL = 'Batch 7'; // keep in sync with ?v= asset URLs
+export const BUILD_LABEL = 'Batch 8'; // keep in sync with ?v= asset URLs
 
 let scene = makeDefaultScene();
 const state = {
@@ -43,6 +44,7 @@ const state = {
   previewAuto: true,
   perfMeter: true,
   snap: false,
+  renderRegion: { on: false, x: 25, y: 25, w: 50, h: 50 }, // batch 8 overlay
   dirty: false,
   busy: false,
   job: null,
@@ -215,11 +217,41 @@ function touch() {
   updateStatus();
 }
 let autosaveTimer = 0, autosaveWarned = false;
+/* QA-safety snapshot + autosave history (batch 8): batch-7 QA in the
+   owner's browser altered the autosaved scene (sky reset, object
+   lost) with no way back. Snapshot slot is explicit; previous
+   autosave rotates at most every 10 minutes so a whole QA/testing
+   session cannot overwrite the pre-session scene. */
+const SNAPSHOT_KEY = 'bryce-web-snapshot';
+const AUTOSAVE_PREV_KEY = 'bryce-web-autosave-prev';
+function snapshotScene() {
+  try {
+    localStorage.setItem(SNAPSHOT_KEY, serializeScene(scene));
+    localStorage.setItem(SNAPSHOT_KEY + '-at', new Date().toISOString());
+    toast('Scene snapshot saved (File → Restore Snapshot)');
+  } catch (e) { toast('Snapshot failed (browser storage full)'); }
+}
+async function restoreStoredScene(key, label) {
+  let raw = null, at = '';
+  try { raw = localStorage.getItem(key); at = localStorage.getItem(key + '-at') || ''; } catch (e) { /* ignore */ }
+  if (!raw) { toast('No ' + label.toLowerCase() + ' saved yet'); return; }
+  if (!await confirmReplace('Restoring the ' + label.toLowerCase())) return;
+  try {
+    loadSceneObject(deserializeScene(raw), label + ' restored' + (at ? ' (' + at.slice(0, 16).replace('T', ' ') + ')' : ''));
+  } catch (err) { console.error(err); toast('Could not restore ' + label.toLowerCase()); }
+}
 function scheduleAutosave() {
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
     try {
-      localStorage.setItem('bryce-web-autosave', serializeScene(scene));
+      const next = serializeScene(scene);
+      const prev = localStorage.getItem('bryce-web-autosave');
+      const prevAt = Date.parse(localStorage.getItem(AUTOSAVE_PREV_KEY + '-at') || '') || 0;
+      if (prev && prev !== next && Date.now() - prevAt > 10 * 60 * 1000) {
+        localStorage.setItem(AUTOSAVE_PREV_KEY, prev);
+        localStorage.setItem(AUTOSAVE_PREV_KEY + '-at', new Date().toISOString());
+      }
+      localStorage.setItem('bryce-web-autosave', next);
       localStorage.setItem('bryce-web-autosave-at', new Date().toISOString());
     } catch (e) {
       // quota (big embedded textures) / private mode: warn once, don't spam
@@ -253,7 +285,47 @@ function endInteractionMode(source) {
     resizeViewport(); // restore full/adaptive scale
     if (!scene.anim.playing) state.maxSamples = Math.max(1, state.quality);
     touch(); // refine to Quality from the interaction cap
+    scheduleIdleRecovery(); // batch 8: probe back up once refined
   }
+}
+/* Idle upscale recovery (batch 8): at the spp cap no passes run, so
+   adaptScale never re-judges and a shrunk preview stuck degraded
+   (owner QA: 304x228 -> 270x202 forever). After refine completes,
+   probe one <=1.12x step up if predicted pass time fits the idle
+   budget, re-render, judge the outcome, repeat with a cooldown. */
+let idleRecoveryTimer = 0;
+function scheduleIdleRecovery(delay = 900) {
+  clearTimeout(idleRecoveryTimer);
+  idleRecoveryTimer = setTimeout(runIdleRecovery, delay);
+}
+function runIdleRecovery() {
+  idleRecoveryTimer = 0;
+  if (!state.previewAuto || isSoftware || state.busy || scene.anim.playing) return;
+  if (typeof document !== 'undefined' && document.hidden) return; // resume on visibilitychange
+  if (state.displayMode === 'wireframe') return;
+  const ready = sampleIdx >= Math.max(1, state.maxSamples);
+  if (!ready) { scheduleIdleRecovery(700); return; } // wait for refine
+  harvestGpuTimes();
+  if (perf.probePrevScale) {
+    const before = perf.autoScale;
+    noteRecoveryOutcome(perf, performance.now());
+    if (perf.autoScale !== before) { // probe overshot: revert + refine
+      resizeViewport(); resetFlag = true; touch(); return;
+    }
+  }
+  const plan = idleRecoveryPlan(perf, {
+    interacting: isInteracting(perf), ready: true, auto: state.previewAuto,
+    hidden: typeof document !== 'undefined' && document.hidden,
+    now: performance.now(),
+  });
+  if (!plan.step) return;
+  perf.probePrevScale = perf.autoScale;
+  perf.autoScale = plan.nextScale;
+  perf.sinceAdjust = 0;
+  resizeViewport();
+  resetFlag = true;
+  state.maxSamples = Math.max(1, state.quality);
+  touch(); // re-render at the probed scale; loop completion reschedules
 }
 const interactionTimers = new Map();
 function pulseInteraction(source, ms = 220) {
@@ -362,6 +434,7 @@ function loop() {
     drawOverlay();
     updateStatus();
     if (renderer.gpuTimer.pendingCount > 0) rafId = requestAnimationFrame(loop);
+    else scheduleIdleRecovery(1200); // refined + idle: probe upscale (batch 8)
   }
 }
 /* First-load calibration + adaptive scale (auto mode only). Applying a
@@ -379,7 +452,12 @@ function applyPerfAdaptation() {
     adaptScale(perf, { interacting: true });
     if (perf.autoScale !== before) resizeViewport();
   } else {
+    const before = perf.autoScale;
     adaptScale(perf, { interacting: false });
+    // Apply idle shrinks now (batch 8): previously the new scale sat
+    // pending until the next changed(), so meter/res disagreed.
+    // Upscale is the recovery probe's job, not adaptScale's deadband.
+    if (perf.autoScale < before) { resizeViewport(); resetFlag = true; touch(); }
   }
 }
 
@@ -651,6 +729,7 @@ function drawOverlay() {
     c.lon.toFixed(2), c.lat.toFixed(2), c.dist.toFixed(3), c.mode,
     c.target.map((v) => v.toFixed(3)).join(','),
     state.selected,
+    state.renderRegion.on ? [state.renderRegion.x, state.renderRegion.y, state.renderRegion.w, state.renderRegion.h].join(',') : '',
     scene.objects.map((o) => o.visible === false ? '' : o.pos.map((v) => v.toFixed(2)).join(',')).join(';'),
   ].join('|');
   if (key === overlayKey) return;
@@ -686,6 +765,26 @@ function drawOverlay() {
   }
   const sel = getSelected();
   if (sel) drawSelectionBox(ctx, sel, proj, sc);
+  // Render-region rectangle (batch 8): see exactly what Render to
+  // Disk will crop, dimmed outside, while the region is enabled.
+  if (state.renderRegion.on) {
+    const r = regionRect(W, H, state.renderRegion);
+    ctx.save();
+    ctx.fillStyle = 'rgba(10,10,14,0.38)';
+    ctx.fillRect(0, 0, W, r.y);
+    ctx.fillRect(0, r.y + r.h, W, H - (r.y + r.h));
+    ctx.fillRect(0, r.y, r.x, r.h);
+    ctx.fillRect(r.x + r.w, r.y, W - (r.x + r.w), r.h);
+    ctx.strokeStyle = '#ffd94d';
+    ctx.lineWidth = Math.max(1.5, 2 * sc);
+    ctx.setLineDash([8 * sc, 5 * sc]);
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#ffd94d';
+    ctx.font = `${Math.max(11, 13 * sc)}px sans-serif`;
+    ctx.fillText('Render region', r.x + 6 * sc, Math.max(14 * sc, r.y - 6 * sc));
+    ctx.restore();
+  }
   drawNavigator();
 }
 function drawNavigator() {
@@ -1514,7 +1613,7 @@ function renderControl(body) {
     <option value="1.6" ${!state.previewAuto && state.previewScale === 1.6 ? 'selected' : ''}>Sharp (1.6×)</option>
   </select>
   <label class="hint"><input type="checkbox" id="perf-meter" ${state.perfMeter ? 'checked' : ''}> perf meter</label></div>
-  <div class="hint">Auto measures real GPU pass time (timer queries, or an occasional sync sample where unsupported) and shrinks the internal resolution (never above Normal) so dragging stays smooth; while you drag or scrub it drops further and refines back to Quality on release. Status bar shows GPU ms/pass + internal resolution + fps estimate.</div>
+  <div class="hint">Auto measures real GPU pass time (timer queries, or an occasional sync sample where unsupported) and shrinks the internal resolution (never above Normal) so dragging stays smooth; while you drag or scrub it drops further and refines back to Quality on release, then probes resolution back up at idle when GPU headroom allows. Status bar shows GPU ms/pass + internal resolution + fps estimate.</div>
   ${range('Exposure', 'data-exposure', 'exposure', scene.exposure ?? 1.3, 0.2, 3, 0.05, 2)}
   <div class="section-title">Render</div>
   <div class="row"><span>Quality</span><select id="render-quality" style="width:auto">
@@ -2069,11 +2168,11 @@ function openRenderDialog() {
           <option value="192">Final (192)</option>
         </select></div>
       </div>
-      <div class="row"><label class="hint"><input type="checkbox" id="rd-region-on"> Render region only</label>
-        <div class="field"><span>Left %</span><input type="number" id="rd-rx" min="0" max="99" value="25" style="width:58px"></div>
-        <div class="field"><span>Top %</span><input type="number" id="rd-ry" min="0" max="99" value="25" style="width:58px"></div>
-        <div class="field"><span>Width %</span><input type="number" id="rd-rw" min="1" max="100" value="50" style="width:58px"></div>
-        <div class="field"><span>Height %</span><input type="number" id="rd-rh" min="1" max="100" value="50" style="width:58px"></div></div>
+      <div class="row"><label class="hint"><input type="checkbox" id="rd-region-on" ${state.renderRegion.on ? 'checked' : ''}> Render region only (shown in viewport)</label>
+        <div class="field"><span>Left %</span><input type="number" id="rd-rx" min="0" max="99" value="${state.renderRegion.x}" style="width:58px"></div>
+        <div class="field"><span>Top %</span><input type="number" id="rd-ry" min="0" max="99" value="${state.renderRegion.y}" style="width:58px"></div>
+        <div class="field"><span>Width %</span><input type="number" id="rd-rw" min="1" max="100" value="${state.renderRegion.w}" style="width:58px"></div>
+        <div class="field"><span>Height %</span><input type="number" id="rd-rh" min="1" max="100" value="${state.renderRegion.h}" style="width:58px"></div></div>
       <div class="hint">Region renders only that rectangle of the full frame (same camera/framing, fewer pixels — a fast way to check detail or beams at high samples). The raytracer runs in this browser. Big sizes with many samples can take a while. Stop cancels the render.</div>
       <div class="row"><button class="btn" id="rd-start">Render</button><button class="btn" id="rd-stop" disabled>Stop</button><span id="rd-progress" class="hint"></span></div>
       <div id="rd-result"></div>
@@ -2081,6 +2180,21 @@ function openRenderDialog() {
     </div>
   </div>`);
   const pr = dlg.querySelector('#rd-progress');
+  // Region overlay (batch 8): inputs drive the viewport rectangle live.
+  const syncRegion = () => {
+    state.renderRegion = {
+      on: dlg.querySelector('#rd-region-on').checked,
+      x: clamp(+dlg.querySelector('#rd-rx').value || 0, 0, 99),
+      y: clamp(+dlg.querySelector('#rd-ry').value || 0, 0, 99),
+      w: clamp(+dlg.querySelector('#rd-rw').value || 50, 1, 100),
+      h: clamp(+dlg.querySelector('#rd-rh').value || 50, 1, 100),
+    };
+    overlayKey = ''; drawOverlay();
+  };
+  for (const id of ['#rd-region-on', '#rd-rx', '#rd-ry', '#rd-rw', '#rd-rh']) {
+    dlg.querySelector(id).addEventListener('input', syncRegion);
+    dlg.querySelector(id).addEventListener('change', syncRegion);
+  }
   dlg.querySelector('#rd-start').onclick = () => {
     const w = clamp(Math.round(+dlg.querySelector('#rd-w').value) || d.width, 64, 4096);
     const h = clamp(Math.round(+dlg.querySelector('#rd-h').value) || d.height, 64, 4096);
@@ -2550,7 +2664,7 @@ function openAbout() {
       <div class="hint"><b>Bryce 3D (1997)</b> by MetaCreations was a landscape generator and raytracer for Windows 95 and Macintosh. This page is an independent, browser-native recreation in the spirit of that software: terrains, sky, materials and a progressive WebGL 2 raytracer.</div>
       <div class="hint">It is not affiliated with MetaCreations or DAZ 3D. It ships no assets or code from the original product. Scenes save as JSON with the extension <b>.br3.json</b>; binary .br3 files from the 1997 software cannot be opened or saved.</div>
       <div class="hint">Everything renders locally in your browser. No data leaves this page.</div>
-      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=7). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
+      <div class="hint">Build: <b>${BUILD_LABEL}</b> (asset version v=8). If the menu bar does not say ${BUILD_LABEL}, your browser is serving a cached older build.</div>
       <div class="dlg-foot"><button class="btn" data-close>Close</button></div>
     </div>
   </div>`);
@@ -2572,9 +2686,16 @@ const MENUS = [
     null,
     ['Save Image…', '', saveImage],
     ['Document Setup…', '', openDocDialog],
+    null,
+    ['Snapshot Scene', '', snapshotScene],
+    ['Restore Snapshot', '', () => restoreStoredScene(SNAPSHOT_KEY, 'Snapshot')],
+    ['Restore Previous Autosave', '', () => restoreStoredScene(AUTOSAVE_PREV_KEY, 'Previous autosave')],
     ['Clear Autosave', '', () => {
-      try { localStorage.removeItem('bryce-web-autosave'); } catch (e) { /* ignore */ }
-      toast('Autosave cleared');
+      try {
+        localStorage.removeItem('bryce-web-autosave');
+        localStorage.removeItem(AUTOSAVE_PREV_KEY);
+      } catch (e) { /* ignore */ }
+      toast('Autosave cleared (snapshot kept)');
     }],
   ]],
   ['Edit', [
@@ -3053,7 +3174,7 @@ async function boot() {
   window.addEventListener('pointerup', endSlider, true);
   window.addEventListener('pointercancel', endSlider, true);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) touch(); // resume paused preview/cloud drift
+    if (!document.hidden) { touch(); scheduleIdleRecovery(); } // resume preview + recovery probe
   });
   // drag & drop scenes / heightmap images
   const dropHint = $('drop-hint');
@@ -3153,5 +3274,5 @@ boot();
 // expose for debugging / tests in browser console
 window.bryce = {
   get scene() { return scene; }, set scene(v) { scene = v; },
-  state, perf, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, deleteKeyAt, jumpToFrame, keySummaryText, changed, loadDemo, surpriseMe,
+  state, perf, renderer, build: BUILD_LABEL, serializeScene: () => serializeScene(scene), deserializeScene, evalAnim, addKey, deleteKey, deleteKeyAt, jumpToFrame, keySummaryText, changed, loadDemo, surpriseMe, snapshotScene, restoreStoredScene, scheduleIdleRecovery,
 };

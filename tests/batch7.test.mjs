@@ -1,4 +1,4 @@
-// Batch 7: shore-foam + upper-cloud visibility fixes, volumetric light
+// Batch 8: shore-foam + upper-cloud visibility fixes, volumetric light
 // beams, cloud shadows, render region.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,17 +14,17 @@ import {
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 7 label + ?v=7 assets everywhere', () => {
+test('version bump: Batch 8 label + ?v=8 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=7/);
-  assert.match(html, /js\/app\.js\?v=7/);
-  assert.match(html, /Batch 7/);
+  assert.match(html, /style\.css\?v=8/);
+  assert.match(html, /js\/app\.js\?v=8/);
+  assert.match(html, /Batch 8/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js', 'js/gl-renderer.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=7'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=8'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 7'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 8'/);
   assert.match(read('package.json'), /tests\/batch7\.test\.mjs/);
 });
 
@@ -56,25 +56,25 @@ test('upper cloud deck: default cover produces visible alpha', () => {
   assert.ok(upperCloudAlpha(0.85, blue.cloudLayer2) > 0.6);
   assert.equal(upperCloudAlpha(0.3, blue.cloudLayer2), 0);
   assert.equal(upperCloudAlpha(0.9, 0), 0);
-  assert.ok(upperCloudAlpha(0.9, 1) <= 0.72);
+  assert.ok(upperCloudAlpha(0.9, 1) <= 0.8); // batch 8 alpha
 });
 
 test('beam phase + cloud shadow factor bounds', () => {
   assert.ok(beamPhase(1) > beamPhase(0.5));
   assert.ok(beamPhase(0.5) > beamPhase(0));
   assert.ok(beamPhase(0) > 0 && beamPhase(0) < 0.3); // faint away from sun
-  assert.ok(beamPhase(99) <= 1.66);
+  assert.ok(beamPhase(99) <= 1.07); // batch 8 broader/lower phase
   assert.equal(cloudShadowFactor(0, 1), 1);
   assert.equal(cloudShadowFactor(1, 0), 1);
-  assert.ok(Math.abs(cloudShadowFactor(1, 1) - 0.2) < 1e-9);
-  assert.ok(cloudShadowFactor(0.5, 0.5) > 0.75);
+  assert.ok(Math.abs(cloudShadowFactor(1, 1) - 0.05) < 1e-9); // batch 8 contrast
+  assert.ok(cloudShadowFactor(0.5, 0.5) > 0.7 && cloudShadowFactor(0.5, 0.5) < 0.8);
 });
 
 test('sky presets carry beams/shadow; night has no beams', () => {
   for (const p of SKY_PRESETS) {
     assert.ok(p.beamStrength >= 0 && p.beamStrength <= 1, p.name);
     assert.ok(p.beamDensity >= 0 && p.beamDensity <= 1, p.name);
-    assert.ok(p.cloudShadow >= 0 && p.cloudShadow <= 0.55, p.name);
+    assert.ok(p.cloudShadow >= 0 && p.cloudShadow <= 0.65, p.name);
     assert.ok(p.cloudLayer2 > 0, p.name);
   }
   assert.equal(skyFromPreset('Night').beamStrength, 0);
@@ -161,8 +161,8 @@ test('shader: beams, cloud shadows, foam fix, region; uniforms uploaded', () => 
     'shadowRay(p + n*0.012, uSunDir, 14.0) * cloudShadowFactor(p)',
     'float width = 0.02 + uWaterParams.y*0.14', // tuned foam band
     'krw *= 1.0 - foamAmt*0.55', // foam suppresses reflection
-    'float th2 = 0.78 - uCloudLayer2*0.48', // visible upper deck
-    'cov2 * 0.72', // deck alpha up from 0.55
+    'float th2 = 0.70 - uCloudLayer2*0.42', // batch 8 deck separation
+    'cov2 * 0.8', // batch 8 deck alpha
     'gl.uniform1f(u.uBeamStrength', 'gl.uniform1f(u.uBeamDensity',
     'gl.uniform1f(u.uCloudShadow', 'gl.uniform2f(u.uFullRes',
     'gl.uniform2f(u.uRegionOffset',

@@ -11,18 +11,18 @@ import {
 
 const read = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8');
 
-test('version bump: Batch 7 label + ?v=7 assets everywhere', () => {
+test('version bump: Batch 8 label + ?v=8 assets everywhere', () => {
   const html = read('index.html');
-  assert.match(html, /style\.css\?v=7/);
-  assert.match(html, /js\/app\.js\?v=7/);
-  assert.match(html, /Batch 7/);
+  assert.match(html, /style\.css\?v=8/);
+  assert.match(html, /js\/app\.js\?v=8/);
+  assert.match(html, /Batch 8/);
   for (const f of ['js/app.js', 'js/presets.js', 'js/scene-io.js']) {
     for (const m of read(f).matchAll(/from '(\.\/[^']+)'/g)) {
-      assert.ok(m[1].endsWith('?v=7'), `${f}: ${m[1]}`);
+      assert.ok(m[1].endsWith('?v=8'), `${f}: ${m[1]}`);
     }
   }
-  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 7'/);
-  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=7'/);
+  assert.match(read('js/app.js'), /BUILD_LABEL = 'Batch 8'/);
+  assert.match(read('js/app.js'), /from '\.\/perf\.js\?v=8'/);
 });
 
 test('adaptive scale shrinks under slow passes, clamps, no oscillation', () => {
